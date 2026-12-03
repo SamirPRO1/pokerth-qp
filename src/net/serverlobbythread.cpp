@@ -424,7 +424,8 @@ return true;
 }
 
 bool RedeemAdmissionTicket(const std::string &socketPath, std::string &ticket,
-   unsigned &playerDbId, std::string &canonicalName, const std::string &requestId)
+   unsigned &playerDbId, std::string &canonicalName, const std::string &requestId,
+   AdmissionDeadline deadline)
 {
 const auto traceStart = std::chrono::steady_clock::now();
 auto trace = [&](const char *phase) {
@@ -443,7 +444,13 @@ if (fd >= 0) {
 struct sockaddr_un address = {};
 address.sun_family = AF_UNIX;
 memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
-AdmissionDeadline deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+if (std::chrono::steady_clock::now() >= deadline) {
+close(fd);
+if (!ticket.empty())
+OPENSSL_cleanse(&ticket[0], ticket.size());
+ticket.clear();
+return false;
+}
 trace("connect_start");
 int connected = connect(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address));
 if (connected < 0 && errno == EINPROGRESS && WaitAdmissionSocket(fd, POLLOUT, deadline)) {
@@ -709,6 +716,10 @@ ServerLobbyThread::MoveSessionToGame(boost::shared_ptr<ServerGame> game, boost::
 void
 ServerLobbyThread::CloseSession(boost::shared_ptr<SessionData> session)
 {
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	if (session)
+		CancelPendingAdmission(session->GetId());
+#endif
 	if (session && session->GetState() != SessionData::Closed) { // Make this call reentrant.
 		try {
 			{
@@ -1247,6 +1258,121 @@ ServerLobbyThread::GetNextGameId()
 	return m_curGameId;
 }
 
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+void
+ServerLobbyThread::StartAdmissionWorkers()
+{
+	if (m_admissionWorkers)
+		return;
+	const std::string socketPath = m_serverConfig.readConfigString("ServerAdmissionSocket");
+	boost::weak_ptr<ServerLobbyThread> weakSelf = shared_from_this();
+	boost::shared_ptr<boost::asio::io_context> ioService = m_ioService;
+	m_admissionWorkers.reset(new ct111admission::WorkerPool(
+			2, 16,
+			[socketPath](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result) {
+				result.accepted = RedeemAdmissionTicket(socketPath, job.ticket,
+						result.playerDbId, result.canonicalName, job.requestId, job.deadline)
+					&& ct111admission::Clock::now() < job.deadline;
+				if (!result.accepted) {
+					result.playerDbId = 0;
+					result.canonicalName.clear();
+				}
+			},
+			[weakSelf, ioService](ct111admission::AdmissionResult &&result) {
+				if (!ioService || ioService->stopped())
+					return;
+				boost::asio::post(*ioService, [weakSelf, result = std::move(result)]() mutable {
+					boost::shared_ptr<ServerLobbyThread> self = weakSelf.lock();
+					if (self)
+						self->HandleAdmissionResult(std::move(result));
+				});
+			}));
+}
+
+void
+ServerLobbyThread::StopAdmissionWorkers()
+{
+	for (auto &entry : m_pendingTicketAdmissions) {
+		m_admissionCompletionGate.Invalidate(entry.first, entry.second.generation);
+		m_admissionCompletionGate.Forget(entry.first, entry.second.generation);
+		if (entry.second.timer)
+			entry.second.timer->cancel();
+	}
+	m_pendingTicketAdmissions.clear();
+	if (m_admissionWorkers) {
+		m_admissionWorkers->Stop();
+		m_admissionWorkers.reset();
+	}
+}
+
+void
+ServerLobbyThread::CancelPendingAdmission(std::uint64_t sessionId)
+{
+	auto found = m_pendingTicketAdmissions.find(sessionId);
+	if (found == m_pendingTicketAdmissions.end())
+		return;
+	m_admissionCompletionGate.Invalidate(sessionId, found->second.generation);
+	m_admissionCompletionGate.Forget(sessionId, found->second.generation);
+	if (found->second.timer)
+		found->second.timer->cancel();
+	m_pendingTicketAdmissions.erase(found);
+}
+
+void
+ServerLobbyThread::HandleAdmissionTimeout(std::uint64_t sessionId, std::uint64_t generation)
+{
+	auto found = m_pendingTicketAdmissions.find(sessionId);
+	if (found == m_pendingTicketAdmissions.end() || found->second.generation != generation)
+		return;
+	if (!m_admissionCompletionGate.Expire(sessionId, generation, ct111admission::Clock::now()))
+		return;
+	boost::shared_ptr<SessionData> session = found->second.session.lock();
+	m_pendingTicketAdmissions.erase(found);
+	m_admissionCompletionGate.Forget(sessionId, generation);
+	if (session && session->GetState() != SessionData::Closed) {
+		LOG_MSG("Ticket admission timed out for session #" << sessionId << ".");
+		SessionError(session, ERR_NET_INVALID_PASSWORD);
+	}
+}
+
+void
+ServerLobbyThread::HandleAdmissionResult(ct111admission::AdmissionResult &&result)
+{
+	auto found = m_pendingTicketAdmissions.find(result.sessionId);
+	if (found == m_pendingTicketAdmissions.end() || found->second.generation != result.generation)
+		return;
+	if (!m_admissionCompletionGate.Complete(result.sessionId, result.generation,
+			ct111admission::Clock::now())) {
+		boost::shared_ptr<SessionData> expired = found->second.session.lock();
+		CancelPendingAdmission(result.sessionId);
+		if (expired && expired->GetState() != SessionData::Closed)
+			SessionError(expired, ERR_NET_INVALID_PASSWORD);
+		return;
+	}
+	boost::shared_ptr<SessionData> session = found->second.session.lock();
+	boost::shared_ptr<SessionData> current = m_sessionManager.GetSessionById(result.sessionId);
+	if (!session || !current || session != current || session->GetState() == SessionData::Closed) {
+		CancelPendingAdmission(result.sessionId);
+		return;
+	}
+	if (found->second.timer)
+		found->second.timer->cancel();
+	InitMessage initMessage = found->second.initMessage;
+	m_pendingTicketAdmissions.erase(found);
+	m_admissionCompletionGate.Forget(result.sessionId, result.generation);
+	if (!result.accepted || result.playerDbId == 0 || result.canonicalName.empty()) {
+		LOG_MSG("Ticket admission rejected for session #" << result.sessionId << ".");
+		SessionError(session, ERR_NET_INVALID_PASSWORD);
+		return;
+	}
+	ResolvedAdmission resolved;
+	resolved.accepted = true;
+	resolved.playerDbId = result.playerDbId;
+	resolved.canonicalName = std::move(result.canonicalName);
+	HandleNetPacketInitInternal(session, initMessage, &resolved);
+}
+#endif
+
 void
 ServerLobbyThread::Main()
 {
@@ -1256,6 +1382,10 @@ ServerLobbyThread::Main()
 		InitChatCleaner();
 		// Start database engine.
 		m_database->Start();
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		if (m_serverConfig.readConfigInt("ServerRequireAdmissionTicket") != 0)
+			StartAdmissionWorkers();
+#endif
 		// Register all timers.
 		RegisterTimers();
 
@@ -1285,6 +1415,9 @@ ServerLobbyThread::Main()
 	} catch (...) {
 		LOG_ERROR("[SERVER-MAIN] Unknown fatal exception in Main()");
 	}
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	StopAdmissionWorkers();
+#endif
 	// Clear all sessions and games.
 	m_sessionManager.Clear();
 	m_gameSessionManager.Clear();
@@ -1464,6 +1597,13 @@ ServerLobbyThread::HandlePacket(boost::shared_ptr<SessionData> session, boost::s
 void
 ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, InitMessage &initMessage)
 {
+	HandleNetPacketInitInternal(session, initMessage, NULL);
+}
+
+void
+ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> session,
+		InitMessage &initMessage, const ResolvedAdmission *resolvedAdmission)
+{
 	LOG_VERBOSE("Received init for session #" << session->GetId() << ".");
 #ifdef POKERTH_ENABLE_CT111_ADMISSION
 	static std::atomic<unsigned long long> admissionTraceSequence(0);
@@ -1474,7 +1614,7 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, I
 
 	// Before any other processing, perform some denial of service and brute
 	// force attack prevention by rate limiting Init packets per address.
-	if (m_serverConfig.readConfigInt("ServerBruteForceProtection") != 0
+	if (!resolvedAdmission && m_serverConfig.readConfigInt("ServerBruteForceProtection") != 0
 			&& !IsLoginRateLimitExempt(session->GetClientAddr())) {
 		if (!AcquireLoginToken(session->GetClientAddr())) {
 			SessionError(session, ERR_NET_INIT_BLOCKED);
@@ -1605,39 +1745,103 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, I
 		noAuth = true;
 	} else if (initMessage.login() == InitMessage::authenticatedLogin) {
 #ifdef POKERTH_ENABLE_CT111_ADMISSION
-		if (requireAdmissionTicket) {
-			std::string ticket = initMessage.has_admissionticket() ? initMessage.admissionticket() : std::string();
-			const bool hasCapability = initMessage.has_supportsadmissiontickets() && initMessage.supportsadmissiontickets();
-			const bool hasLegacyPassword = initMessage.has_clientuserdata();
-			initMessage.clear_admissionticket();
-			initMessage.clear_clientuserdata();
-			bool redeemed = false;
-			if (hasCapability && !ticket.empty() && !hasLegacyPassword) {
-				std::cerr << "ct111_admission request_id=" << admissionTraceId
-				          << " phase=init_ticket_received elapsed_us="
-				          << std::chrono::duration_cast<std::chrono::microseconds>(
-				             std::chrono::steady_clock::now() - initTraceStart).count() << std::endl;
-				redeemed = RedeemAdmissionTicket(m_serverConfig.readConfigString("ServerAdmissionSocket"),
-										 ticket, ticketPlayerDbId, playerName, admissionTraceId);
-				std::cerr << "ct111_admission request_id=" << admissionTraceId
-				          << " phase=redeem_return accepted=" << (redeemed ? 1 : 0)
-				          << " elapsed_us="
-				          << std::chrono::duration_cast<std::chrono::microseconds>(
-				             std::chrono::steady_clock::now() - initTraceStart).count() << std::endl;
-			}
-			if (!ticket.empty()) {
-				OPENSSL_cleanse(&ticket[0], ticket.size());
-				ticket.clear();
-			}
-			if (!hasCapability || !redeemed || hasLegacyPassword) {
-				LOG_MSG("Ticket admission rejected for peer " << session->GetClientAddr() << ".");
-				SessionError(session, ERR_NET_INVALID_PASSWORD);
+		if (ct111admission::UsesTicketAdmission(true, requireAdmissionTicket,
+				static_cast<int>(initMessage.login()),
+				static_cast<int>(InitMessage::authenticatedLogin))) {
+			if (resolvedAdmission) {
+				if (!resolvedAdmission->accepted || resolvedAdmission->playerDbId == 0
+						|| resolvedAdmission->canonicalName.empty()) {
+					LOG_MSG("Ticket admission rejected for peer " << session->GetClientAddr() << ".");
+					SessionError(session, ERR_NET_INVALID_PASSWORD);
+					return;
+				}
+				ticketPlayerDbId = resolvedAdmission->playerDbId;
+				playerName = resolvedAdmission->canonicalName;
+				initMessage.set_nickname(playerName);
+				noAuth = true;
+				ticketAuthenticated = true;
+				// Ticket mode deliberately accepts only the server-selected default avatar.
+			} else {
+				const bool hasCapability = initMessage.has_supportsadmissiontickets()
+						&& initMessage.supportsadmissiontickets();
+				const bool hasLegacyPassword = initMessage.has_clientuserdata();
+				std::string ticket = initMessage.has_admissionticket()
+						? initMessage.admissionticket() : std::string();
+				if (initMessage.has_admissionticket()) {
+					std::string *raw = initMessage.mutable_admissionticket();
+					if (!raw->empty())
+						OPENSSL_cleanse(&(*raw)[0], raw->size());
+					initMessage.clear_admissionticket();
+				}
+				if (initMessage.has_clientuserdata()) {
+					std::string *raw = initMessage.mutable_clientuserdata();
+					if (!raw->empty())
+						OPENSSL_cleanse(&(*raw)[0], raw->size());
+					initMessage.clear_clientuserdata();
+				}
+				if (!hasCapability || ticket.size() != 43 || hasLegacyPassword || !m_admissionWorkers) {
+					if (!ticket.empty())
+						OPENSSL_cleanse(&ticket[0], ticket.size());
+					LOG_MSG("Ticket admission rejected for peer " << session->GetClientAddr() << ".");
+					SessionError(session, ERR_NET_INVALID_PASSWORD);
+					return;
+				}
+
+				const std::uint64_t sessionId = session->GetId();
+				const ct111admission::Deadline deadline =
+						ct111admission::Clock::now() + std::chrono::milliseconds(500);
+				std::uint64_t generation = 0;
+				if (!m_admissionCompletionGate.Begin(sessionId, deadline, generation)
+						|| m_pendingTicketAdmissions.find(sessionId) != m_pendingTicketAdmissions.end()) {
+					if (!ticket.empty())
+						OPENSSL_cleanse(&ticket[0], ticket.size());
+					LOG_MSG("Ticket admission already pending for session #" << sessionId << ".");
+					SessionError(session, ERR_NET_INVALID_PASSWORD);
+					return;
+				}
+
+				PendingTicketAdmission pending;
+				pending.generation = generation;
+				pending.deadline = deadline;
+				pending.session = session;
+				pending.initMessage = initMessage;
+				pending.timer.reset(new boost::asio::steady_timer(*m_ioService));
+				auto inserted = m_pendingTicketAdmissions.emplace(sessionId, std::move(pending));
+				if (!inserted.second) {
+					m_admissionCompletionGate.Invalidate(sessionId, generation);
+					m_admissionCompletionGate.Forget(sessionId, generation);
+					if (!ticket.empty())
+						OPENSSL_cleanse(&ticket[0], ticket.size());
+					SessionError(session, ERR_NET_INVALID_PASSWORD);
+					return;
+				}
+				boost::weak_ptr<ServerLobbyThread> weakSelf = shared_from_this();
+				inserted.first->second.timer->expires_at(deadline);
+				inserted.first->second.timer->async_wait(
+						[weakSelf, sessionId, generation](const boost::system::error_code &ec) {
+							if (ec == boost::asio::error::operation_aborted)
+								return;
+						boost::shared_ptr<ServerLobbyThread> self = weakSelf.lock();
+						if (self)
+							self->HandleAdmissionTimeout(sessionId, generation);
+						});
+
+				ct111admission::AdmissionJob job;
+				job.sessionId = sessionId;
+				job.generation = generation;
+				job.deadline = deadline;
+				job.requestId = admissionTraceId;
+				job.ticket = std::move(ticket);
+				if (!m_admissionWorkers->Submit(std::move(job))) {
+					CancelPendingAdmission(sessionId);
+					LOG_MSG("Ticket admission queue full; denying session #" << sessionId << ".");
+					SessionError(session, ERR_NET_INVALID_PASSWORD);
+					return;
+				}
+				// The lobby event loop returns immediately. Only its posted
+				// completion handler may continue Init and create a player session.
 				return;
 			}
-			initMessage.set_nickname(playerName);
-			noAuth = true;
-			ticketAuthenticated = true;
-			// Ticket mode deliberately accepts only the server-selected default avatar.
 		} else
 #endif
 		{

@@ -39,6 +39,8 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <chrono>
 #include <deque>
+#include <memory>
+#include <cstdint>
 
 #include <net/sessionmanager.h>
 #include <net/netpacket.h>
@@ -47,6 +49,9 @@
 #include <db/serverdbcallback.h>
 #include <gui/guiinterface.h>
 #include <gamedata.h>
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+#include <net/ct111admissionasync.h>
+#endif
 
 #define NET_LOBBY_THREAD_TERMINATE_TIMEOUT_MSEC		20000
 #define NET_ADMIN_IRC_TERMINATE_TIMEOUT_MSEC		4000
@@ -66,6 +71,7 @@ struct Gsasl;
 
 class ServerLobbyThread : public Thread, public boost::enable_shared_from_this<ServerLobbyThread>
 {
+	struct ResolvedAdmission;
 public:
 	ServerLobbyThread(GuiInterface &gui, ServerMode mode, ConfigFile &serverConfig, AvatarManager &avatarManager,
 					  boost::shared_ptr<boost::asio::io_context> ioService);
@@ -194,6 +200,7 @@ protected:
 
 	void HandlePacket(boost::shared_ptr<SessionData> session, boost::shared_ptr<NetPacket> packet);
 	void HandleNetPacketInit(boost::shared_ptr<SessionData> session, InitMessage &initMessage);
+	void HandleNetPacketInitInternal(boost::shared_ptr<SessionData> session, InitMessage &initMessage, const ResolvedAdmission *resolved);
 	void HandleNetPacketAuthClientResponse(boost::shared_ptr<SessionData> session, const AuthClientResponseMessage &clientResponse);
 	void HandleNetPacketAvatarHeader(boost::shared_ptr<SessionData> session, const AvatarHeaderMessage &avatarHeader);
 	void HandleNetPacketUnknownAvatar(boost::shared_ptr<SessionData> session, const UnknownAvatarMessage &unknownAvatar);
@@ -310,8 +317,32 @@ protected:
 
 private:
 
-	boost::shared_ptr<boost::asio::io_context> m_ioService;
+	struct ResolvedAdmission {
+		bool accepted = false;
+		unsigned playerDbId = 0;
+		std::string canonicalName;
+	};
 
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	struct PendingTicketAdmission {
+		std::uint64_t generation = 0;
+		ct111admission::Deadline deadline;
+		boost::weak_ptr<SessionData> session;
+		InitMessage initMessage;
+		boost::shared_ptr<boost::asio::steady_timer> timer;
+	};
+	void StartAdmissionWorkers();
+	void StopAdmissionWorkers();
+	void HandleAdmissionResult(ct111admission::AdmissionResult &&result);
+	void HandleAdmissionTimeout(std::uint64_t sessionId, std::uint64_t generation);
+	void CancelPendingAdmission(std::uint64_t sessionId);
+
+	ct111admission::CompletionGate m_admissionCompletionGate;
+	std::unique_ptr<ct111admission::WorkerPool> m_admissionWorkers;
+	std::map<std::uint64_t, PendingTicketAdmission> m_pendingTicketAdmissions;
+#endif
+
+	boost::shared_ptr<boost::asio::io_context> m_ioService;
 	boost::shared_ptr<InternalServerCallback> m_internalServerCallback;
 	boost::shared_ptr<SenderHelper> m_sender;
 
