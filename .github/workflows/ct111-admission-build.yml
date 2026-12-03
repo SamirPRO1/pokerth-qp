@@ -60,6 +60,7 @@ jobs:
       - name: Verify pinned source ancestry and compiler
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor 4cd0e2a0b97862f935ce6022d7289b90987a7007 HEAD
           git merge-base --is-ancestor 666bf95492a4756c65b3b6cfc6b659a9a9aaa035 HEAD
