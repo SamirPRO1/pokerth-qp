@@ -42,7 +42,8 @@ class ServerAcceptWebHelper : public ServerAcceptInterface
 public:
 	ServerAcceptWebHelper(ServerCallback &serverCallback, boost::shared_ptr<boost::asio::io_context> ioService,
 						  const std::string &webSocketResource, const std::string &webSocketOrigin, const bool &websocketTls,
-						  const std::string &tlsCertFile = std::string(), const std::string &tlsKeyFile = std::string());
+						  const std::string &tlsCertFile = std::string(), const std::string &tlsKeyFile = std::string(),
+						  bool loopbackOnly = false);
 
 	virtual void Listen(unsigned serverPort, bool ipv6, const std::string &logDir,
 						boost::shared_ptr<ServerLobbyThread> lobbyThread);
@@ -71,6 +72,7 @@ private:
 	std::string m_tlsCertFile;
 	std::string m_tlsKeyFile;
 	bool m_tls;
+	bool m_loopbackOnly;
 
 	boost::shared_ptr<ServerLobbyThread> m_lobbyThread;
 };

@@ -184,6 +184,7 @@ NetPacketValidator::ValidateInitMessage(const NetPacket &packet)
 				&& (!msg.has_authserverpassword() || VALIDATE_STRING_SIZE(msg.authserverpassword(), 1, 64))
 				&& (!msg.has_nickname() || VALIDATE_STRING_SIZE(msg.nickname(), 1, 64))
 				&& (!msg.has_clientuserdata() || VALIDATE_STRING_SIZE(msg.clientuserdata(), 1, 256))
+				&& (!msg.has_admissionticket() || VALIDATE_STRING_SIZE(msg.admissionticket(), 43, 43))
 				&& (!msg.has_avatarhash() || msg.avatarhash().size() == 16)) {
 
 			retVal = true;

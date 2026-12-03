@@ -50,6 +50,20 @@
 #include <core/openssl_wrapper.h>
 #include <configfile.h>
 #include <playerinterface.h>
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+#include <boost/property_tree/json_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
+#include <openssl/crypto.h>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
 
 #include <fstream>
 #include <sstream>
@@ -64,6 +78,8 @@
 #include <boost/lexical_cast.hpp>
 #include <ctime>
 #include <string>
+#include <set>
+#include <chrono>
 
 #define SERVER_MAX_NUM_LOBBY_SESSIONS				1536		// Maximum number of idle users in lobby.
 #define SERVER_MAX_NUM_TOTAL_SESSIONS				2000	// Total maximum of sessions, fitting a 2048 handle limit
@@ -363,6 +379,120 @@ private:
 };
 
 
+
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+namespace {
+using AdmissionDeadline = std::chrono::steady_clock::time_point;
+
+bool WaitAdmissionSocket(int fd, short events, AdmissionDeadline deadline)
+{
+for (;;) {
+auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+if (remaining <= 0)
+return false;
+struct pollfd pfd = {fd, events, 0};
+int result = poll(&pfd, 1, static_cast<int>(remaining));
+if (result > 0)
+return (pfd.revents & events) != 0;
+if (result == 0)
+return false;
+if (errno != EINTR)
+return false;
+}
+}
+
+bool TransferAdmissionBytes(int fd, char *data, size_t length, bool writeData, AdmissionDeadline deadline)
+{
+size_t offset = 0;
+while (offset < length) {
+if (!WaitAdmissionSocket(fd, writeData ? POLLOUT : POLLIN, deadline))
+return false;
+ssize_t count = writeData
+? send(fd, data + offset, length - offset, MSG_NOSIGNAL)
+: recv(fd, data + offset, length - offset, 0);
+if (count > 0) {
+offset += static_cast<size_t>(count);
+continue;
+}
+if (count < 0 && errno == EINTR)
+continue;
+return false;
+}
+return true;
+}
+
+bool RedeemAdmissionTicket(const std::string &socketPath, std::string &ticket,
+   unsigned &playerDbId, std::string &canonicalName)
+{
+bool accepted = false;
+if (ticket.size() == 43 && !socketPath.empty() && socketPath.size() < sizeof(((struct sockaddr_un *)0)->sun_path)) {
+int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+if (fd >= 0) {
+struct sockaddr_un address = {};
+address.sun_family = AF_UNIX;
+memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
+AdmissionDeadline deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+int connected = connect(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address));
+if (connected < 0 && errno == EINPROGRESS && WaitAdmissionSocket(fd, POLLOUT, deadline)) {
+int error = 0;
+socklen_t errorSize = sizeof(error);
+if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorSize) == 0 && error == 0)
+connected = 0;
+}
+if (connected == 0) {
+std::string request = std::string("{\"version\":1,\"ticket\":\"") + ticket + "\"}";
+uint32_t requestSize = htonl(static_cast<uint32_t>(request.size()));
+if (request.size() <= 4096
+&& TransferAdmissionBytes(fd, reinterpret_cast<char *>(&requestSize), sizeof(requestSize), true, deadline)
+&& TransferAdmissionBytes(fd, &request[0], request.size(), true, deadline)) {
+uint32_t responseSize = 0;
+if (TransferAdmissionBytes(fd, reinterpret_cast<char *>(&responseSize), sizeof(responseSize), false, deadline)) {
+responseSize = ntohl(responseSize);
+if (responseSize > 0 && responseSize <= 1024) {
+std::string response(responseSize, '\0');
+if (TransferAdmissionBytes(fd, &response[0], response.size(), false, deadline)) {
+try {
+boost::property_tree::ptree tree;
+std::istringstream input(response);
+boost::property_tree::read_json(input, tree);
+std::set<std::string> fields;
+for (const auto &item : tree)
+fields.insert(item.first);
+if (fields == std::set<std::string>{"version", "ok", "player_id", "username"}
+&& tree.get<unsigned>("version") == 1
+&& tree.get<bool>("ok")) {
+unsigned id = tree.get<unsigned>("player_id");
+std::string name = tree.get<std::string>("username");
+bool safeName = !name.empty() && name.size() <= 64;
+for (unsigned char c : name)
+safeName = safeName && c >= 0x20 && c != 0x7f;
+if (id > 0 && id <= 0x7fffffff && safeName) {
+playerDbId = id;
+canonicalName = name;
+accepted = true;
+}
+}
+} catch (...) {
+accepted = false;
+}
+OPENSSL_cleanse(&response[0], response.size());
+}
+}
+}
+OPENSSL_cleanse(&request[0], request.size());
+}
+close(fd);
+}
+}
+}
+if (!ticket.empty())
+OPENSSL_cleanse(&ticket[0], ticket.size());
+ticket.clear();
+return accepted;
+}
+}
+#endif
+
 ServerLobbyThread::ServerLobbyThread(GuiInterface &gui, ServerMode mode, ConfigFile &serverConfig,
 									 AvatarManager &avatarManager, boost::shared_ptr<boost::asio::io_context> ioService)
 	: m_ioService(ioService), m_authContext(NULL), m_gui(gui), m_avatarManager(avatarManager),
@@ -474,6 +604,10 @@ ServerLobbyThread::AddConnection(boost::shared_ptr<SessionData> sessionData)
 				boost::mutex::scoped_lock lock(m_statMutex);
 				netAnnounce->set_numplayersonserver(m_statData.numberOfPlayersOnServer);
 			}
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+			if (m_serverConfig.readConfigInt("ServerRequireAdmissionTicket") != 0)
+				netAnnounce->set_supportsadmissiontickets(true);
+#endif
 			GetSender().Send(sessionData, packet);
 			sessionData->GetReceiveBuffer().StartAsyncRead(sessionData);
 		} else {
@@ -1247,7 +1381,7 @@ ServerLobbyThread::HandlePacket(boost::shared_ptr<SessionData> session, boost::s
 
 		if (session->GetState() == SessionData::Init) {
 			if (packet->GetMsg()->messagetype() == PokerTHMessage::Type_InitMessage) {
-				HandleNetPacketInit(session, packet->GetMsg()->initmessage());
+				HandleNetPacketInit(session, *packet->GetMsg()->mutable_initmessage());
 			} else if (packet->GetMsg()->messagetype() == PokerTHMessage::Type_AuthClientResponseMessage) {
 				HandleNetPacketAuthClientResponse(session, packet->GetMsg()->authclientresponsemessage());
 			} else if (packet->GetMsg()->messagetype() == PokerTHMessage::Type_AvatarHeaderMessage) {
@@ -1305,7 +1439,7 @@ ServerLobbyThread::HandlePacket(boost::shared_ptr<SessionData> session, boost::s
 }
 
 void
-ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, const InitMessage &initMessage)
+ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, InitMessage &initMessage)
 {
 	LOG_VERBOSE("Received init for session #" << session->GetId() << ".");
 
@@ -1395,8 +1529,20 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, c
 	MD5Buf avatarMD5;
 	bool noAuth = false;
 	bool validGuest = false;
+	bool ticketAuthenticated = false;
+	unsigned ticketPlayerDbId = 0;
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	const bool requireAdmissionTicket = m_serverConfig.readConfigInt("ServerRequireAdmissionTicket") != 0;
+#else
+	const bool requireAdmissionTicket = false;
+#endif
 
 	if (initMessage.login() == InitMessage::guestLogin) {
+		if (requireAdmissionTicket && (initMessage.has_admissionticket() || initMessage.supportsadmissiontickets())) {
+			initMessage.clear_admissionticket();
+			SessionError(session, ERR_NET_INVALID_PASSWORD);
+			return;
+		}
 		// Gast-Login
 		// Optional restriction (off by default): allow only one guest per IP
 		// address and at most SERVER_MAX_GUEST_USERS_LOBBY guests in the lobby.
@@ -1429,14 +1575,48 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, c
 		}
 		noAuth = true;
 	} else if (initMessage.login() == InitMessage::authenticatedLogin) {
-		playerName = initMessage.nickname();
-		if (initMessage.has_avatarhash()) {
-			memcpy(avatarMD5.GetData(), initMessage.avatarhash().data(), MD5_DATA_SIZE);
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		if (requireAdmissionTicket) {
+			std::string ticket = initMessage.has_admissionticket() ? initMessage.admissionticket() : std::string();
+			const bool hasCapability = initMessage.has_supportsadmissiontickets() && initMessage.supportsadmissiontickets();
+			const bool hasLegacyPassword = initMessage.has_clientuserdata();
+			initMessage.clear_admissionticket();
+			initMessage.clear_clientuserdata();
+			bool redeemed = false;
+			if (hasCapability && !ticket.empty() && !hasLegacyPassword)
+				redeemed = RedeemAdmissionTicket(m_serverConfig.readConfigString("ServerAdmissionSocket"),
+										 ticket, ticketPlayerDbId, playerName);
+			if (!ticket.empty()) {
+				OPENSSL_cleanse(&ticket[0], ticket.size());
+				ticket.clear();
+			}
+			if (!hasCapability || !redeemed || hasLegacyPassword) {
+				LOG_MSG("Ticket admission rejected for peer " << session->GetClientAddr() << ".");
+				SessionError(session, ERR_NET_INVALID_PASSWORD);
+				return;
+			}
+			initMessage.set_nickname(playerName);
+			noAuth = true;
+			ticketAuthenticated = true;
+			// Ticket mode deliberately accepts only the server-selected default avatar.
+		} else
+#endif
+		{
+			// A ticket sent to a non-ticket server is not allowed to become a legacy password.
+			if (initMessage.has_admissionticket()) {
+				initMessage.clear_admissionticket();
+				SessionError(session, ERR_NET_INVALID_PASSWORD);
+				return;
+			}
+			playerName = initMessage.nickname();
+			if (initMessage.has_avatarhash()) {
+				memcpy(avatarMD5.GetData(), initMessage.avatarhash().data(), MD5_DATA_SIZE);
+			}
+			if (initMessage.has_clientuserdata()) {
+				session->AuthSetPassword(initMessage.clientuserdata());
+			}
+			noAuth = false;
 		}
-		if (initMessage.has_clientuserdata()) {
-			session->AuthSetPassword(initMessage.clientuserdata());
-		}
-		noAuth = false;
 	} else {
 		SessionError(session, ERR_NET_INVALID_PASSWORD);
 		return;
@@ -1485,6 +1665,11 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, c
 	}
 #endif
 
+	// Ticket mode never replaces a live session; ambiguous retries fail closed.
+	if (ticketAuthenticated && GetPlayerId(playerName) != 0) {
+		SessionError(session, ERR_NET_PLAYER_NAME_IN_USE);
+		return;
+	}
 	// Check whether the player name is banned.
 	if (GetBanManager().IsPlayerBanned(playerName)) {
 		SessionError(session, ERR_NET_PLAYER_BANNED);
@@ -1500,6 +1685,11 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, c
 	boost::shared_ptr<PlayerData> tmpPlayerData(
 		new PlayerData(GetNextUniquePlayerId(), 0, PLAYER_TYPE_HUMAN, validGuest ? PLAYER_RIGHTS_GUEST : PLAYER_RIGHTS_NORMAL, false));
 	tmpPlayerData->SetName(playerName);
+	if (ticketAuthenticated) {
+		tmpPlayerData->SetDBId(ticketPlayerDbId);
+		// No role/admin claims cross IPC. Keep the ordinary account role.
+		tmpPlayerData->SetRights(PLAYER_RIGHTS_NORMAL);
+	}
 	tmpPlayerData->SetAvatarMD5(avatarMD5);
 	// Remember what the client announced: the error paths clear
 	// SetAvatarMD5(), and without this value it would no longer be possible

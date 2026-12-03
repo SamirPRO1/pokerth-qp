@@ -93,6 +93,9 @@ main(int argc, char *argv[])
 	//_CrtSetBreakAlloc(10260);
 
 	bool readonlyConfig = false;
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	bool ct111Foreground = false;
+#endif
 	string pidFile;
 	int logLevel = 1;
 	{
@@ -104,6 +107,9 @@ main(int argc, char *argv[])
 		("log-level,l", po::value<int>(), "set log level (0=minimal, 1=default, 2=verbose)")
 		("pid-file,p", po::value<string>(), "create pid-file in different location")
 		("readonly-config", "treat config file as read-only")
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		("ct111-foreground", "test only: keep the opt-in CT111 admission server in foreground")
+#endif
 		;
 
 		po::variables_map vm;
@@ -130,6 +136,9 @@ main(int argc, char *argv[])
 			pidFile = vm["pid-file"].as<string>();
 		if (vm.count("readonly-config"))
 			readonlyConfig = true;
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		ct111Foreground = vm.count("ct111-foreground") != 0;
+#endif
 	}
 
 	boost::shared_ptr<QtToolsInterface> myQtToolsInterface(CreateQtToolsWrapper());
@@ -144,7 +153,11 @@ main(int argc, char *argv[])
 	// TODO: Hack
 #ifndef _WIN32
 #ifdef QT_NO_DEBUG
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	if (!ct111Foreground && daemon(0, 0) != 0) {
+#else
 	if (daemon(0, 0) != 0) {
+#endif
 		cout << "Failed to start daemon." << endl;
 		return 1;
 	}

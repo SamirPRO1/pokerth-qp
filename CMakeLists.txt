@@ -4,6 +4,11 @@ set(QT_MIN_VERSION "6.7.0")
 
 project(POKERTH)
 
+option(POKERTH_ENABLE_CT111_ADMISSION "Enable isolated CT111 game admission prototype" OFF)
+if(POKERTH_ENABLE_CT111_ADMISSION AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "The CT111 admission prototype is Linux-only and is not a supported Windows or browser client feature")
+endif()
+
 # Windows: enable the RC language so that pokerth.rc.in (app icon pokerth.ico and
 # version info, see cmake/PokerthWindowsResource.cmake) can be embedded into the
 # client .exe. project() only enables C/CXX; without this

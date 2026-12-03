@@ -31,6 +31,7 @@
 
 #include <boost/asio.hpp>
 #include <net/servermanager.h>
+#include <stdexcept>
 #include <net/socket_helper.h>
 #include <net/serverlobbythread.h>
 #include <net/serveraccepthelper.h>
@@ -75,6 +76,8 @@ ServerManager::Init(unsigned serverPort, unsigned websocketPort, bool ipv6, bool
 					const string &webSocketResource, const string &webSocketOrigin)
 {
 	GetLobbyThread().Init(logDir);
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+#endif
 
 	// Both listeners present the same certificate. Cleared entries fall back to
 	// the tls/ folder next to the executable (see GetServerTlsCertFile).
@@ -82,7 +85,11 @@ ServerManager::Init(unsigned serverPort, unsigned websocketPort, bool ipv6, bool
 	const string tlsKeyFile(GetConfig().readConfigString("ServerTlsKeyFile"));
 
 	if (proto & TRANSPORT_PROTOCOL_TCP) {
-		boost::shared_ptr<ServerAcceptInterface> tcpAcceptHelper(new ServerAcceptHelper<boost::asio::ip::tcp>(GetGui(), m_ioService, serverTls, tlsCertFile, tlsKeyFile));
+		bool admissionTicketMode = false;
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		admissionTicketMode = GetConfig().readConfigInt("ServerRequireAdmissionTicket") != 0;
+#endif
+		boost::shared_ptr<ServerAcceptInterface> tcpAcceptHelper(new ServerAcceptHelper<boost::asio::ip::tcp>(GetGui(), m_ioService, serverTls, tlsCertFile, tlsKeyFile, admissionTicketMode));
 		tcpAcceptHelper->Listen(serverPort, ipv6, logDir, m_lobbyThread);
 		m_acceptHelperPool.push_back(tcpAcceptHelper);
 	}
@@ -93,8 +100,15 @@ ServerManager::Init(unsigned serverPort, unsigned websocketPort, bool ipv6, bool
 			m_acceptHelperPool.push_back(sctpAcceptHelper);
 		}*/
 	if (proto & TRANSPORT_PROTOCOL_WEBSOCKET) {
+		bool admissionTicketMode = false;
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		admissionTicketMode = GetConfig().readConfigInt("ServerRequireAdmissionTicket") != 0;
+		if (admissionTicketMode && !websocketTls) {
+			throw std::runtime_error("ticket mode requires TLS for WebSocket transport");
+		}
+#endif
 		boost::shared_ptr<ServerAcceptInterface> webAcceptHelper(
-			new ServerAcceptWebHelper(GetGui(), m_ioService, webSocketResource, webSocketOrigin, websocketTls, tlsCertFile, tlsKeyFile));
+			new ServerAcceptWebHelper(GetGui(), m_ioService, webSocketResource, webSocketOrigin, websocketTls, tlsCertFile, tlsKeyFile, admissionTicketMode));
 		webAcceptHelper->Listen(websocketPort, ipv6, logDir, m_lobbyThread);
 		m_acceptHelperPool.push_back(webAcceptHelper);
 	}

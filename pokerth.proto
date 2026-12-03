@@ -144,6 +144,8 @@ message AnnounceMessage {
 	}
 	required	ServerType		serverType = 4;
 	required	uint32			numPlayersOnServer = 5;
+	// Optional capability; legacy clients ignore unknown fields.
+	optional	bool			supportsAdmissionTickets = 6 [default = false];
 }
 
 // buildId identifies the client type and its version, clientPlatform the
@@ -178,6 +180,9 @@ message InitMessage {
 		platformIos = 5;
 	}
 	optional	ClientPlatform	clientPlatform = 9;
+	// Ticket mode requires both this explicit capability and an opaque ticket.
+	optional	bool			supportsAdmissionTickets = 10 [default = false];
+	optional	string		admissionTicket = 11;
 }
 
 message AuthServerChallengeMessage {

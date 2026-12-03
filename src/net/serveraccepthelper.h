@@ -76,8 +76,9 @@ public:
 	typedef typename P::socket P_socket;
 
 	ServerAcceptHelper(ServerCallback &serverCallback, boost::shared_ptr<boost::asio::io_context> ioService, bool tls,
-					   const std::string &tlsCertFile = std::string(), const std::string &tlsKeyFile = std::string())
-		: m_ioService(ioService), m_serverCallback(serverCallback)
+					   const std::string &tlsCertFile = std::string(), const std::string &tlsKeyFile = std::string(),
+					   bool loopbackOnly = false)
+		: m_ioService(ioService), m_serverCallback(serverCallback), m_loopbackOnly(loopbackOnly)
 	{
 		m_tls = tls;
 		m_acceptor.reset(new P_acceptor(*m_ioService));
@@ -128,7 +129,7 @@ public:
 		m_lobbyThread = lobbyThread;
 
 		try {
-			InternalListen(serverPort, ipv6);
+			InternalListen(serverPort, ipv6, m_loopbackOnly);
 		} catch (const PokerTHException &e) {
 			LOG_ERROR(e.what());
 			GetCallback().SignalNetServerError(e.GetErrorId(), e.GetOsErrorCode());
@@ -148,14 +149,16 @@ public:
 	}
 protected:
 
-	void InternalListen(unsigned serverPort, bool ipv6)
+	void InternalListen(unsigned serverPort, bool ipv6, bool loopbackOnly)
 	{
 		if (serverPort < 1024)
 			throw ServerException(__FILE__, __LINE__, ERR_SOCK_INVALID_PORT, 0);
 
 		// TODO consider sctp
 		// Prepare Listen.
-		if (ipv6) {
+		if (loopbackOnly) {
+			m_endpoint.reset(new P_endpoint(boost::asio::ip::address_v4::loopback(), serverPort));
+		} else if (ipv6) {
 			m_endpoint.reset(new P_endpoint(P::v6(), serverPort));
 		} else {
 			m_endpoint.reset(new P_endpoint(P::v4(), serverPort));
@@ -789,6 +792,7 @@ protected:
 private:
 	boost::shared_ptr<boost::asio::io_context> m_ioService;
 	boost::shared_ptr<P_acceptor> m_acceptor;
+	bool m_loopbackOnly = false;
 	boost::shared_ptr<P_endpoint> m_endpoint;
 	boost::shared_ptr<boost::asio::ssl::context> m_sslContext;
 	ServerCallback &m_serverCallback;

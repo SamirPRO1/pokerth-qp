@@ -41,12 +41,13 @@ using namespace std;
 
 ServerAcceptWebHelper::ServerAcceptWebHelper(ServerCallback &serverCallback, boost::shared_ptr<boost::asio::io_context> ioService,
 		const string &webSocketResource, const string &webSocketOrigin, const bool &websocketTls,
-		const string &tlsCertFile, const string &tlsKeyFile)
+		const string &tlsCertFile, const string &tlsKeyFile, bool loopbackOnly)
 	: m_ioService(ioService), m_serverCallback(serverCallback),
 	  m_webSocketResource(webSocketResource), m_webSocketOrigin(webSocketOrigin),
 	  m_tlsCertFile(tlsCertFile), m_tlsKeyFile(tlsKeyFile)
 {
 	m_tls = websocketTls;
+	m_loopbackOnly = loopbackOnly;
 	if(m_tls) {
 		m_webSocketTlsServer.reset(new tls_server);
 	} else {
@@ -78,7 +79,11 @@ ServerAcceptWebHelper::Listen(unsigned serverPort, bool /*ipv6*/, const std::str
 		m_webSocketTlsServer->set_message_handler(boost::bind(boost::mem_fn(&ServerAcceptWebHelper::on_message), this, boost::placeholders::_1, boost::placeholders::_2));
 		m_webSocketTlsServer->set_tls_init_handler(boost::bind(boost::mem_fn(&ServerAcceptWebHelper::on_tls_init), this, boost::placeholders::_1));
 
-		m_webSocketTlsServer->listen(serverPort);
+		if (m_loopbackOnly) {
+			m_webSocketTlsServer->listen(boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), serverPort));
+		} else {
+			m_webSocketTlsServer->listen(serverPort);
+		}
 		m_webSocketTlsServer->start_accept();
 	} else {
 		// Set logging settings
@@ -96,7 +101,11 @@ ServerAcceptWebHelper::Listen(unsigned serverPort, bool /*ipv6*/, const std::str
 		m_webSocketServer->set_close_handler(boost::bind(boost::mem_fn(&ServerAcceptWebHelper::on_close), this, boost::placeholders::_1));
 		m_webSocketServer->set_message_handler(boost::bind(boost::mem_fn(&ServerAcceptWebHelper::on_message), this, boost::placeholders::_1, boost::placeholders::_2));
 
-		m_webSocketServer->listen(serverPort);
+		if (m_loopbackOnly) {
+			m_webSocketServer->listen(boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), serverPort));
+		} else {
+			m_webSocketServer->listen(serverPort);
+		}
 		m_webSocketServer->start_accept();
 	}
 

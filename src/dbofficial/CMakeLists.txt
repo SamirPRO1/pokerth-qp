@@ -67,5 +67,8 @@ target_link_libraries(pokerth_official_server PUBLIC pokerth_protocol)
 target_link_libraries(pokerth_official_server PRIVATE Qt6::Xml Qt6::Sql)
 
 target_compile_definitions(pokerth_official_server PUBLIC POKERTH_OFFICIAL_SERVER POKERTH_DEDICATED_SERVER HAVE_OPENSSL)
+if(POKERTH_ENABLE_CT111_ADMISSION)
+    target_compile_definitions(pokerth_official_server PRIVATE POKERTH_ENABLE_CT111_ADMISSION)
+endif()
 
 install(TARGETS pokerth_official_server DESTINATION bin OPTIONAL COMPONENT pokerth_official_server)
