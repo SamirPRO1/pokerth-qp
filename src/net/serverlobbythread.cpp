@@ -80,6 +80,8 @@
 #include <string>
 #include <set>
 #include <chrono>
+#include <atomic>
+#include <iostream>
 
 #define SERVER_MAX_NUM_LOBBY_SESSIONS				1536		// Maximum number of idle users in lobby.
 #define SERVER_MAX_NUM_TOTAL_SESSIONS				2000	// Total maximum of sessions, fitting a 2048 handle limit
@@ -422,8 +424,18 @@ return true;
 }
 
 bool RedeemAdmissionTicket(const std::string &socketPath, std::string &ticket,
-   unsigned &playerDbId, std::string &canonicalName)
+   unsigned &playerDbId, std::string &canonicalName, const std::string &requestId)
 {
+const auto traceStart = std::chrono::steady_clock::now();
+auto trace = [&](const char *phase) {
+const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+  std::chrono::steady_clock::now() - traceStart).count();
+const auto monotonicNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+  std::chrono::steady_clock::now().time_since_epoch()).count();
+std::cerr << "ct111_admission request_id=" << requestId << " phase=" << phase
+          << " mono_ns=" << monotonicNs << " elapsed_us=" << elapsed << std::endl;
+};
+trace("uds_begin");
 bool accepted = false;
 if (ticket.size() == 43 && !socketPath.empty() && socketPath.size() < sizeof(((struct sockaddr_un *)0)->sun_path)) {
 int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -432,6 +444,7 @@ struct sockaddr_un address = {};
 address.sun_family = AF_UNIX;
 memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
 AdmissionDeadline deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+trace("connect_start");
 int connected = connect(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address));
 if (connected < 0 && errno == EINPROGRESS && WaitAdmissionSocket(fd, POLLOUT, deadline)) {
 int error = 0;
@@ -439,18 +452,27 @@ socklen_t errorSize = sizeof(error);
 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorSize) == 0 && error == 0)
 connected = 0;
 }
+trace(connected == 0 ? "connect_done_ok" : "connect_done_failed");
 if (connected == 0) {
-std::string request = std::string("{\"version\":1,\"ticket\":\"") + ticket + "\"}";
+std::string request = std::string("{\"version\":1,\"request_id\":\"") + requestId +
+  "\",\"ticket\":\""+ ticket + "\"}";
 uint32_t requestSize = htonl(static_cast<uint32_t>(request.size()));
-if (request.size() <= 4096
+trace("request_write_start");
+const bool requestSent = request.size() <= 4096
 && TransferAdmissionBytes(fd, reinterpret_cast<char *>(&requestSize), sizeof(requestSize), true, deadline)
-&& TransferAdmissionBytes(fd, &request[0], request.size(), true, deadline)) {
+&& TransferAdmissionBytes(fd, &request[0], request.size(), true, deadline);
+trace(requestSent ? "request_write_done" : "request_write_failed");
+if (requestSent) {
 uint32_t responseSize = 0;
-if (TransferAdmissionBytes(fd, reinterpret_cast<char *>(&responseSize), sizeof(responseSize), false, deadline)) {
+trace("response_read_start");
+const bool responseHeaderRead = TransferAdmissionBytes(fd, reinterpret_cast<char *>(&responseSize), sizeof(responseSize), false, deadline);
+trace(responseHeaderRead ? "response_header_read" : "response_header_read_failed");
+if (responseHeaderRead) {
 responseSize = ntohl(responseSize);
 if (responseSize > 0 && responseSize <= 1024) {
 std::string response(responseSize, '\0');
 if (TransferAdmissionBytes(fd, &response[0], response.size(), false, deadline)) {
+trace("response_body_read");
 try {
 boost::property_tree::ptree tree;
 std::istringstream input(response);
@@ -485,6 +507,7 @@ close(fd);
 }
 }
 }
+trace(accepted ? "redeem_accepted" : "redeem_denied");
 if (!ticket.empty())
 OPENSSL_cleanse(&ticket[0], ticket.size());
 ticket.clear();
@@ -1442,6 +1465,12 @@ void
 ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, InitMessage &initMessage)
 {
 	LOG_VERBOSE("Received init for session #" << session->GetId() << ".");
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	static std::atomic<unsigned long long> admissionTraceSequence(0);
+	const std::string admissionTraceId = std::to_string(getpid()) + "-" +
+		std::to_string(++admissionTraceSequence);
+	const auto initTraceStart = std::chrono::steady_clock::now();
+#endif
 
 	// Before any other processing, perform some denial of service and brute
 	// force attack prevention by rate limiting Init packets per address.
@@ -1583,9 +1612,19 @@ ServerLobbyThread::HandleNetPacketInit(boost::shared_ptr<SessionData> session, I
 			initMessage.clear_admissionticket();
 			initMessage.clear_clientuserdata();
 			bool redeemed = false;
-			if (hasCapability && !ticket.empty() && !hasLegacyPassword)
+			if (hasCapability && !ticket.empty() && !hasLegacyPassword) {
+				std::cerr << "ct111_admission request_id=" << admissionTraceId
+				          << " phase=init_ticket_received elapsed_us="
+				          << std::chrono::duration_cast<std::chrono::microseconds>(
+				             std::chrono::steady_clock::now() - initTraceStart).count() << std::endl;
 				redeemed = RedeemAdmissionTicket(m_serverConfig.readConfigString("ServerAdmissionSocket"),
-										 ticket, ticketPlayerDbId, playerName);
+										 ticket, ticketPlayerDbId, playerName, admissionTraceId);
+				std::cerr << "ct111_admission request_id=" << admissionTraceId
+				          << " phase=redeem_return accepted=" << (redeemed ? 1 : 0)
+				          << " elapsed_us="
+				          << std::chrono::duration_cast<std::chrono::microseconds>(
+				             std::chrono::steady_clock::now() - initTraceStart).count() << std::endl;
+			}
 			if (!ticket.empty()) {
 				OPENSSL_cleanse(&ticket[0], ticket.size());
 				ticket.clear();
