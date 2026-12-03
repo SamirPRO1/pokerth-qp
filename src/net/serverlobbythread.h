@@ -336,6 +336,7 @@ private:
 	void HandleAdmissionResult(ct111admission::AdmissionResult &&result);
 	void HandleAdmissionTimeout(std::uint64_t sessionId, std::uint64_t generation);
 	void CancelPendingAdmission(std::uint64_t sessionId);
+	bool HasPendingTicketAdmission(std::uint64_t sessionId) const;
 
 	ct111admission::CompletionGate m_admissionCompletionGate;
 	std::unique_ptr<ct111admission::WorkerPool> m_admissionWorkers;

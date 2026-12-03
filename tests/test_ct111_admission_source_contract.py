@@ -1,0 +1,64 @@
+"""Static regression checks for the CT111 server integration wiring.
+
+These checks inspect source structure; they are not a server build or runtime
+acceptance test.
+"""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class AdmissionSourceContractTests(unittest.TestCase):
+    def test_feature_is_default_off_and_only_enabled_for_official_server(self):
+        root_cmake = (ROOT / "CMakeLists.txt").read_text()
+        official_cmake = (ROOT / "src/dbofficial/CMakeLists.txt").read_text()
+        dedicated_cmake = (ROOT / "src/CMakeLists.txt").read_text()
+        self.assertRegex(root_cmake, r'option\(POKERTH_ENABLE_CT111_ADMISSION[^\n]* OFF\)')
+        self.assertRegex(official_cmake, r'if\(POKERTH_ENABLE_CT111_ADMISSION\)\s+target_compile_definitions\(pokerth_official_server PRIVATE POKERTH_ENABLE_CT111_ADMISSION\)')
+        self.assertNotIn("POKERTH_ENABLE_CT111_ADMISSION", dedicated_cmake)
+
+    def test_pending_session_cannot_process_more_client_packets(self):
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        start = source.index("ServerLobbyThread::HandlePacket(")
+        end = source.index("ServerLobbyThread::HandleNetPacketInit(", start)
+        body = source[start:end]
+        guard = body.index("HasPendingTicketAdmission(session->GetId())")
+        activity = body.index("packet->IsClientActivity()")
+        self.assertLess(guard, activity)
+        self.assertIn("SessionError(session, ERR_SOCK_INVALID_STATE)", body[guard:activity])
+
+    def test_result_is_generation_session_and_init_state_fenced(self):
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        start = source.index("ServerLobbyThread::HandleAdmissionResult(")
+        end = source.index("#endif", start)
+        body = source[start:end]
+        self.assertIn("found->second.generation != result.generation", body)
+        self.assertIn("m_admissionCompletionGate.Complete", body)
+        self.assertIn("session != current", body)
+        self.assertIn("session->GetState() != SessionData::Init", body)
+
+    def test_ticket_moves_into_cleansing_job_before_pending_storage(self):
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        start = source.index("ct111admission::AdmissionJob job;", source.index("ServerLobbyThread::HandleNetPacketInitInternal"))
+        end = source.index("m_admissionWorkers->Submit", start)
+        body = source[start:end]
+        self.assertIn("job.ticket.swap(*raw)", body)
+        self.assertLess(body.index("job.ticket.swap(*raw)"), body.index("m_pendingTicketAdmissions.emplace"))
+        self.assertNotRegex(body, r"std::string\s+ticket\s*=")
+
+    def test_adapter_rejects_duplicate_response_fields(self):
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        self.assertIn("fields.size() == tree.size()", source)
+
+    def test_shutdown_joins_workers_before_clearing_sessions(self):
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        start = source.index("ServerLobbyThread::Main()")
+        end = source.index("ServerLobbyThread::RegisterTimers()", start)
+        body = source[start:end]
+        self.assertLess(body.index("StopAdmissionWorkers()"), body.index("m_sessionManager.Clear()"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

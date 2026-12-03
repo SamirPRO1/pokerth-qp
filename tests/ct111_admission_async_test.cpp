@@ -35,7 +35,9 @@ static void TestGateDeadlineDisconnectAndDuplicate()
     std::uint64_t generation = 0;
     assert(gate.Begin(7, now + 500ms, generation));
     assert(!gate.Begin(7, now + 1s, generation));
+    assert(gate.IsPending(7, generation));
     assert(gate.Complete(7, generation, now + 499ms));
+    assert(!gate.IsPending(7, generation));
     assert(!gate.Complete(7, generation, now + 499ms)); // duplicate callback
     gate.Forget(7, generation);
 
@@ -48,6 +50,7 @@ static void TestGateDeadlineDisconnectAndDuplicate()
     std::uint64_t disconnectedGeneration = 0;
     assert(gate.Begin(7, now + 500ms, disconnectedGeneration));
     assert(gate.Invalidate(7, disconnectedGeneration));
+    assert(!gate.IsPending(7, disconnectedGeneration));
     assert(!gate.Complete(7, disconnectedGeneration, now + 10ms)); // disconnect
     std::uint64_t nextGeneration = 0;
     assert(gate.Begin(7, now + 1s, nextGeneration));
@@ -74,6 +77,8 @@ static void TestEventLoopRemainsResponsiveAndAdapterFailureDenies()
     bool releaseWork = false;
     std::promise<AdmissionResult> completed;
     auto future = completed.get_future();
+    std::promise<bool> nextLobbyTurn;
+    auto lobbyFuture = nextLobbyTurn.get_future();
 
     WorkerPool pool(1, 1,
         [&](AdmissionJob &, AdmissionResult &) {
@@ -85,14 +90,19 @@ static void TestEventLoopRemainsResponsiveAndAdapterFailureDenies()
         },
         [&](AdmissionResult &&result) { completed.set_value(std::move(result)); });
 
-    assert(pool.Submit(Job(1, Clock::now() + 2s)));
+    // The fake lobby loop submits, then immediately processes its next turn.
+    // The adapter worker remains blocked until the test explicitly releases it.
+    std::thread fakeLobby([&] {
+        const bool submitted = pool.Submit(Job(1, Clock::now() + 2s));
+        nextLobbyTurn.set_value(submitted);
+    });
     {
         std::unique_lock<std::mutex> lock(mutex);
         assert(condition.wait_for(lock, 1s, [&] { return workStarted; }));
     }
-    // This is the fake event-loop turn while adapter work is blocked.
-    const bool nextLobbyEventRan = true;
-    assert(nextLobbyEventRan);
+    assert(lobbyFuture.wait_for(100ms) == std::future_status::ready);
+    assert(lobbyFuture.get());
+    fakeLobby.join();
     assert(future.wait_for(0ms) == std::future_status::timeout);
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -101,6 +111,26 @@ static void TestEventLoopRemainsResponsiveAndAdapterFailureDenies()
     condition.notify_all();
     AdmissionResult result = future.get();
     assert(!result.accepted); // worker exception fails closed
+}
+
+static void TestConsumedTicketWithoutResponseFailsClosed()
+{
+    std::atomic<bool> ticketConsumed{false};
+    std::atomic<unsigned> adapterCalls{0};
+    std::promise<AdmissionResult> completed;
+    auto future = completed.get_future();
+    WorkerPool pool(1, 1,
+        [&](AdmissionJob &, AdmissionResult &result) {
+            ++adapterCalls;
+            ticketConsumed = true; // fake adapter commits one-use consumption
+            result.accepted = false; // response is lost/ambiguous; never retry
+        },
+        [&](AdmissionResult &&result) { completed.set_value(std::move(result)); });
+    assert(pool.Submit(Job(9, Clock::now() + 1s, "single-use")));
+    const AdmissionResult result = future.get();
+    assert(ticketConsumed);
+    assert(adapterCalls == 1);
+    assert(!result.accepted);
 }
 
 static void TestQueueOverflowAndQueueWaitConsumesDeadline()
@@ -206,6 +236,7 @@ int main()
     TestGateDeadlineDisconnectAndDuplicate();
     TestTicketGatePreservesGuestAndLegacyPaths();
     TestEventLoopRemainsResponsiveAndAdapterFailureDenies();
+    TestConsumedTicketWithoutResponseFailsClosed();
     TestQueueOverflowAndQueueWaitConsumesDeadline();
     TestShutdownDropsQueueAndRejectsNewWork();
 }

@@ -487,7 +487,8 @@ boost::property_tree::read_json(input, tree);
 std::set<std::string> fields;
 for (const auto &item : tree)
 fields.insert(item.first);
-if (fields == std::set<std::string>{"version", "ok", "player_id", "username"}
+if (fields.size() == tree.size()
+&& fields == std::set<std::string>{"version", "ok", "player_id", "username"}
 && tree.get<unsigned>("version") == 1
 && tree.get<bool>("ok")) {
 unsigned id = tree.get<unsigned>("player_id");
@@ -1305,6 +1306,12 @@ ServerLobbyThread::StopAdmissionWorkers()
 	}
 }
 
+bool
+ServerLobbyThread::HasPendingTicketAdmission(std::uint64_t sessionId) const
+{
+	return m_pendingTicketAdmissions.find(sessionId) != m_pendingTicketAdmissions.end();
+}
+
 void
 ServerLobbyThread::CancelPendingAdmission(std::uint64_t sessionId)
 {
@@ -1351,7 +1358,7 @@ ServerLobbyThread::HandleAdmissionResult(ct111admission::AdmissionResult &&resul
 	}
 	boost::shared_ptr<SessionData> session = found->second.session.lock();
 	boost::shared_ptr<SessionData> current = m_sessionManager.GetSessionById(result.sessionId);
-	if (!session || !current || session != current || session->GetState() == SessionData::Closed) {
+	if (!session || !current || session != current || session->GetState() != SessionData::Init) {
 		CancelPendingAdmission(result.sessionId);
 		return;
 	}
@@ -1530,6 +1537,12 @@ void
 ServerLobbyThread::HandlePacket(boost::shared_ptr<SessionData> session, boost::shared_ptr<NetPacket> packet)
 {
 	if (session && packet && session->GetState() != SessionData::Closed) {
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+		if (HasPendingTicketAdmission(session->GetId())) {
+			SessionError(session, ERR_SOCK_INVALID_STATE);
+			return;
+		}
+#endif
 		if (packet->IsClientActivity()) {
 			session->ResetActivityTimer();
 			session->ResetGlobalTimeout();
@@ -1765,12 +1778,10 @@ ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> se
 				const bool hasCapability = initMessage.has_supportsadmissiontickets()
 						&& initMessage.supportsadmissiontickets();
 				const bool hasLegacyPassword = initMessage.has_clientuserdata();
-				std::string ticket = initMessage.has_admissionticket()
-						? initMessage.admissionticket() : std::string();
+				ct111admission::AdmissionJob job;
 				if (initMessage.has_admissionticket()) {
 					std::string *raw = initMessage.mutable_admissionticket();
-					if (!raw->empty())
-						OPENSSL_cleanse(&(*raw)[0], raw->size());
+					job.ticket.swap(*raw);
 					initMessage.clear_admissionticket();
 				}
 				if (initMessage.has_clientuserdata()) {
@@ -1779,9 +1790,7 @@ ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> se
 						OPENSSL_cleanse(&(*raw)[0], raw->size());
 					initMessage.clear_clientuserdata();
 				}
-				if (!hasCapability || ticket.size() != 43 || hasLegacyPassword || !m_admissionWorkers) {
-					if (!ticket.empty())
-						OPENSSL_cleanse(&ticket[0], ticket.size());
+				if (!hasCapability || job.ticket.size() != 43 || hasLegacyPassword || !m_admissionWorkers) {
 					LOG_MSG("Ticket admission rejected for peer " << session->GetClientAddr() << ".");
 					SessionError(session, ERR_NET_INVALID_PASSWORD);
 					return;
@@ -1793,8 +1802,6 @@ ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> se
 				std::uint64_t generation = 0;
 				if (!m_admissionCompletionGate.Begin(sessionId, deadline, generation)
 						|| m_pendingTicketAdmissions.find(sessionId) != m_pendingTicketAdmissions.end()) {
-					if (!ticket.empty())
-						OPENSSL_cleanse(&ticket[0], ticket.size());
 					LOG_MSG("Ticket admission already pending for session #" << sessionId << ".");
 					SessionError(session, ERR_NET_INVALID_PASSWORD);
 					return;
@@ -1810,8 +1817,6 @@ ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> se
 				if (!inserted.second) {
 					m_admissionCompletionGate.Invalidate(sessionId, generation);
 					m_admissionCompletionGate.Forget(sessionId, generation);
-					if (!ticket.empty())
-						OPENSSL_cleanse(&ticket[0], ticket.size());
 					SessionError(session, ERR_NET_INVALID_PASSWORD);
 					return;
 				}
@@ -1826,12 +1831,10 @@ ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> se
 							self->HandleAdmissionTimeout(sessionId, generation);
 						});
 
-				ct111admission::AdmissionJob job;
 				job.sessionId = sessionId;
 				job.generation = generation;
 				job.deadline = deadline;
 				job.requestId = admissionTraceId;
-				job.ticket = std::move(ticket);
 				if (!m_admissionWorkers->Submit(std::move(job))) {
 					CancelPendingAdmission(sessionId);
 					LOG_MSG("Ticket admission queue full; denying session #" << sessionId << ".");
