@@ -128,7 +128,8 @@ protected:
 	// could drift out of sync with it.
 	void EnqueueQuery(const boost::shared_ptr<AsyncDBQuery> &query);
 	void RequeueQuery(const boost::shared_ptr<AsyncDBQuery> &query);
-	bool WaitForQuery(unsigned timeoutSec);
+	enum class QueryWaitResult { WorkAvailable, Timeout, TerminationRequested };
+	QueryWaitResult WaitForQuery(unsigned timeoutSec);
 	size_t GetQueueSize() const;
 	// Fail all pending queries, so that no caller waits for a reply forever.
 	void DrainQueueWithError();

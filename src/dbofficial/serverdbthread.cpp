@@ -674,20 +674,27 @@ ServerDBThread::GetQueueSize() const
 // requested, or the keepalive interval elapsed. The queue itself is the
 // predicate - there is no separate counter that could get out of step with
 // it, so a query can never end up sitting in the queue unnoticed.
-bool
+ServerDBThread::QueryWaitResult
 ServerDBThread::WaitForQuery(unsigned timeoutSec)
 {
 	const boost::posix_time::ptime deadline =
 		boost::posix_time::microsec_clock::universal_time()
 		+ boost::posix_time::seconds(timeoutSec);
 	boost::mutex::scoped_lock lock(m_asyncQueueMutex);
-	while (m_asyncQueue.empty() && !ShouldTerminate()) {
+	while (m_asyncQueue.empty()) {
+		// ShouldTerminate() consumes the one-shot termination semaphore. Return
+		// that outcome explicitly so Main() cannot mistake it for a timeout and
+		// wait again after the shutdown request has been consumed.
+		if (ShouldTerminate())
+			return QueryWaitResult::TerminationRequested;
 		if (!m_queueCondition.timed_wait(lock, deadline))
 			break; // Keepalive interval elapsed.
 	}
-	if (m_asyncQueue.empty())
+	if (m_asyncQueue.empty()) {
 		m_queueHighWater = 0;
-	return !m_asyncQueue.empty();
+		return QueryWaitResult::Timeout;
+	}
+	return QueryWaitResult::WorkAvailable;
 }
 
 void
@@ -719,7 +726,10 @@ ServerDBThread::Main()
 			// closing idle connections (default wait_timeout is often 28800s,
 			// but external/cloud MySQL hosts frequently use much shorter values
 			// like 60-300s).
-			bool hasWork = WaitForQuery(DB_SERVER_LOG_FLUSH_SEC);
+			const QueryWaitResult waitResult = WaitForQuery(DB_SERVER_LOG_FLUSH_SEC);
+			if (waitResult == QueryWaitResult::TerminationRequested)
+				break;
+			const bool hasWork = waitResult == QueryWaitResult::WorkAvailable;
 			const boost::posix_time::ptime now = boost::posix_time::microsec_clock::universal_time();
 			if (hasWork) {
 				// Validate the connection is still alive before executing.
