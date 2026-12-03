@@ -1,0 +1,204 @@
+name: CT111 async admission official server build
+
+on:
+  push:
+    branches:
+      - codex/ct111-admission-ci
+    paths:
+      - .github/workflows/ct111-admission-build.yml
+      - CMakeLists.txt
+      - cmake/**
+      - src/**
+      - tests/ct111_admission_async_test.cpp
+      - tests/test_ct111_admission_source_contract.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ct111-admission-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  official-server:
+    name: Official server (feature OFF and ON)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: ubuntu:24.04
+      options: --cpus=2 --memory=12g
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      QT_VERSION: 6.9.3
+      QT6_ROOT: /opt/Qt/6.9.3/gcc_64
+    steps:
+      - name: Install compiler and build prerequisites
+        shell: sh
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y \
+            bash build-essential g++-13 cmake ninja-build git wget ca-certificates \
+            python3 python3-pip python3-venv pkg-config file \
+            libssl-dev libwebsocketpp-dev libmariadb-dev \
+            libgl-dev libx11-dev libxkbcommon-dev libglib2.0-dev \
+            libfontconfig-dev libfreetype-dev libegl-dev libpulse-dev \
+            libx11-xcb1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-shm0 libxcb-sync1 \
+            libxcb-xfixes0 libxcb-xkb1 libxcb-xinput0 libxcb-glx0 libxcb-util1 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1
+
+      - name: Checkout exact workflow revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned source ancestry and compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor 4cd0e2a0b97862f935ce6022d7289b90987a7007 HEAD
+          git merge-base --is-ancestor 666bf95492a4756c65b3b6cfc6b659a9a9aaa035 HEAD
+          g++-13 --version | head -1
+          g++-13 -std=c++23 -dM -E -x c++ /dev/null | grep -E '^#define __cplusplus '
+          cmake --version | head -1
+          openssl version
+          git rev-parse HEAD
+
+      - name: Build pinned Boost and Protobuf toolchain
+        run: |
+          set -euo pipefail
+          wget -q https://archives.boost.io/release/1.88.0/source/boost_1_88_0.tar.gz
+          tar xzf boost_1_88_0.tar.gz
+          cd boost_1_88_0
+          ./bootstrap.sh --prefix=/usr/local
+          ./b2 -j2 install \
+            --with-iostreams --with-random --with-thread \
+            --with-filesystem --with-program_options \
+            --with-system --with-date_time
+          cd ..
+          rm -rf boost_1_88_0 boost_1_88_0.tar.gz
+
+          wget -q https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protobuf-all-21.12.tar.gz
+          mkdir protobuf-src
+          tar xzf protobuf-all-21.12.tar.gz -C protobuf-src --strip-components=1
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_SHARED_LIBS=ON \
+            -S protobuf-src -B protobuf-build
+          cmake --build protobuf-build --parallel 2
+          cmake --install protobuf-build
+          rm -rf protobuf-src protobuf-all-21.12.tar.gz protobuf-build
+          ldconfig
+          grep 'BOOST_LIB_VERSION' /usr/local/include/boost/version.hpp
+          protoc --version
+
+      - name: Install pinned Qt SDK and matching Qt sources
+        run: |
+          set -euo pipefail
+          python3 -m venv /opt/aqtvenv
+          /opt/aqtvenv/bin/pip install --disable-pip-version-check --no-cache-dir 'aqtinstall==3.3.0'
+          /opt/aqtvenv/bin/aqt install-qt --outputdir /opt/Qt \
+            linux desktop "$QT_VERSION" linux_gcc_64 \
+            -m qtmultimedia qtwebsockets qtshadertools qt5compat qtimageformats
+          /opt/aqtvenv/bin/aqt install-src --outputdir /opt/Qt \
+            linux "$QT_VERSION" --archives qtbase
+          test -x "$QT6_ROOT/bin/qt-cmake"
+          "$QT6_ROOT/bin/qmake6" -query QT_VERSION || "$QT6_ROOT/bin/qmake" -query QT_VERSION
+
+      - name: Build and verify matching Qt QMYSQL driver
+        run: |
+          set -euo pipefail
+          mysql_lib_dir="$(pkg-config --variable=libdir libmariadb)"
+          test -f "$mysql_lib_dir/libmariadb.so"
+          "$QT6_ROOT/bin/qt-cmake" -G Ninja \
+            -S "/opt/Qt/$QT_VERSION/Src/qtbase/src/plugins/sqldrivers" \
+            -B /tmp/qt-qmysql-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$QT6_ROOT" \
+            -DMySQL_INCLUDE_DIR=/usr/include/mariadb \
+            -DMySQL_LIBRARY="$mysql_lib_dir/libmariadb.so"
+          cmake --build /tmp/qt-qmysql-build --target QMYSQLDriverPlugin --parallel 2
+          cmake --install /tmp/qt-qmysql-build
+          test -f "$QT6_ROOT/plugins/sqldrivers/libqsqlmysql.so"
+          cat > /tmp/qmysql-driver-check.cpp <<'CPP'
+          #include <QCoreApplication>
+          #include <QSqlDatabase>
+          #include <QDebug>
+          int main(int argc, char **argv) {
+              QCoreApplication app(argc, argv);
+              const auto drivers = QSqlDatabase::drivers();
+              qInfo() << "Qt SQL drivers:" << drivers;
+              return drivers.contains(QStringLiteral("QMYSQL")) ? 0 : 1;
+          }
+          CPP
+          export PKG_CONFIG_PATH="$QT6_ROOT/lib/pkgconfig"
+          g++-13 -std=c++23 -fPIC \
+            $(pkg-config --cflags Qt6Core Qt6Sql) \
+            /tmp/qmysql-driver-check.cpp \
+            $(pkg-config --libs Qt6Core Qt6Sql) \
+            -o /tmp/qmysql-driver-check
+          QT_PLUGIN_PATH="$QT6_ROOT/plugins" \
+            LD_LIBRARY_PATH="$QT6_ROOT/lib:/usr/local/lib" \
+            /tmp/qmysql-driver-check
+
+      - name: Run async helper and source wiring tests
+        run: |
+          set -euo pipefail
+          python3 tests/test_ct111_admission_source_contract.py
+          g++-13 -std=c++23 -Wall -Wextra -Werror -pthread -Isrc \
+            tests/ct111_admission_async_test.cpp -lcrypto \
+            -o /tmp/ct111-admission-async-test
+          /tmp/ct111-admission-async-test
+
+      - name: Configure and build official server with admission OFF and ON
+        run: |
+          set -euo pipefail
+          for mode in off on; do
+            if [ "$mode" = on ]; then feature=ON; else feature=OFF; fi
+            build_dir="/tmp/pokerth-official-server-$mode"
+            cmake -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH="$QT6_ROOT" \
+              -DCMAKE_POLICY_DEFAULT_CMP0144=NEW \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DCMAKE_C_COMPILER=gcc-13 \
+              -DCMAKE_CXX_COMPILER=g++-13 \
+              -DPOKERTH_ENABLE_CT111_ADMISSION="$feature" \
+              -S . -B "$build_dir"
+            EXPECT_ADMISSION="$feature" python3 - "$build_dir/compile_commands.json" <<'PY'
+          import json, os, sys
+          entries = json.load(open(sys.argv[1], encoding="utf-8"))
+          server = [e for e in entries if e.get("file", "").endswith("src/net/serverlobbythread.cpp")
+                    and "POKERTH_OFFICIAL_SERVER" in (e.get("command", "") or " ".join(e.get("arguments", [])))]
+          if len(server) != 1:
+              raise SystemExit(f"expected one official-server lobby compile entry, got {len(server)}")
+          command = server[0].get("command", "") or " ".join(server[0].get("arguments", []))
+          enabled = "POKERTH_ENABLE_CT111_ADMISSION" in command
+          expected = os.environ["EXPECT_ADMISSION"] == "ON"
+          if enabled != expected:
+              raise SystemExit(f"admission compile definition enabled={enabled}; expected={expected}")
+          print(f"official_server_admission_{os.environ['EXPECT_ADMISSION'].lower()}=verified")
+          PY
+            cmake --build "$build_dir" --target pokerth_official_server --parallel 2
+            find "$build_dir" -type f -name pokerth_official_server -executable -print -quit | grep .
+            echo "official_server_feature_${mode}=built"
+          done
+
+      - name: Record toolchain and commit summary
+        run: |
+          {
+            echo "## CT111 async admission build verification"
+            echo ""
+            echo "- Source commit: `$GITHUB_SHA`"
+            echo "- Runner/container: ubuntu-24.04 / ubuntu:24.04; maximum 2 CPUs, 12 GiB RAM, 120 minutes"
+            echo "- Compiler: $(g++-13 --version | head -1) with C++23 mode"
+            echo "- Qt: $QT_VERSION; Boost: 1.88.0; Protobuf: 3.21.12; OpenSSL: $(openssl version)"
+            echo "- QMYSQL: built against the Ubuntu MariaDB client library and checked as a Qt driver; no database connection or integration test is performed"
+            echo "- Build logs above distinguish default OFF and experimental ON; this workflow does not run game, browser, or database acceptance"
+          } >> "$GITHUB_STEP_SUMMARY"
