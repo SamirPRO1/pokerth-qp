@@ -154,7 +154,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/test_ct111_admission_source_contract.py
-          g++-13 -std=c++23 -Wall -Wextra -Werror -pthread -Isrc \
+          g++-13 -std=c++23 -Wall -Wextra -Werror -pthread -Isrc/net \
             tests/ct111_admission_async_test.cpp -lcrypto \
             -o /tmp/ct111-admission-async-test
           /tmp/ct111-admission-async-test
