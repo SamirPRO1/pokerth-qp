@@ -126,7 +126,8 @@ jobs:
             -DMySQL_INCLUDE_DIR=/usr/include/mariadb \
             -DMySQL_LIBRARY="$mysql_lib_dir/libmariadb.so"
           cmake --build /tmp/qt-qmysql-build --target QMYSQLDriverPlugin --parallel 2
-          cmake --install /tmp/qt-qmysql-build
+          mkdir -p "$QT6_ROOT/plugins/sqldrivers"
+          cp /tmp/qt-qmysql-build/plugins/sqldrivers/libqsqlmysql.so "$QT6_ROOT/plugins/sqldrivers/libqsqlmysql.so"
           test -f "$QT6_ROOT/plugins/sqldrivers/libqsqlmysql.so"
           cat > /tmp/qmysql-driver-check.cpp <<'CPP'
           #include <QCoreApplication>
