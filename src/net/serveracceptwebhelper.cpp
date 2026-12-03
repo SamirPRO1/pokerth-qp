@@ -113,15 +113,18 @@ namespace
 // Templated so it works for both the TLS and non-TLS connection types.
 template<typename ConPtr>
 bool
-ValidateAndNegotiate(ConPtr con, const std::string &resource, const std::string &origin)
+ValidateAndNegotiate(ConPtr con, const std::string &resource, const std::string &origin, bool tls)
 {
 	if (!con) {
 		return false;
 	}
+	const std::string originScheme = tls ? "https://" : "http://";
+	const std::string wwwOriginScheme = tls ? "https://www." : "http://www.";
 	bool ok = (resource.empty() || con->get_resource() == resource)
-			  && (origin.empty() ||
-				  (con->get_origin() != "null" &&
-				   (con->get_origin() == "http://" + origin || con->get_origin() == "http://www." + origin)));
+	          && (origin.empty() ||
+	              (con->get_origin() != "null" &&
+	               (con->get_origin() == originScheme + origin ||
+	                con->get_origin() == wwwOriginScheme + origin)));
 	if (ok) {
 		// If the client offered the length-prefix subprotocol, select it so it
 		// is echoed back in the handshake. Both sides then frame every packet
@@ -143,9 +146,9 @@ bool
 ServerAcceptWebHelper::validate(websocketpp::connection_hdl hdl)
 {
 	if (m_tls) {
-		return ValidateAndNegotiate(m_webSocketTlsServer->get_con_from_hdl(hdl), m_webSocketResource, m_webSocketOrigin);
+		return ValidateAndNegotiate(m_webSocketTlsServer->get_con_from_hdl(hdl), m_webSocketResource, m_webSocketOrigin, true);
 	}
-	return ValidateAndNegotiate(m_webSocketServer->get_con_from_hdl(hdl), m_webSocketResource, m_webSocketOrigin);
+	return ValidateAndNegotiate(m_webSocketServer->get_con_from_hdl(hdl), m_webSocketResource, m_webSocketOrigin, false);
 }
 
 void
