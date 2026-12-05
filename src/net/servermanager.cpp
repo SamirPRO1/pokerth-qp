@@ -32,6 +32,7 @@
 #include <boost/asio.hpp>
 #include <net/servermanager.h>
 #include <stdexcept>
+#include <iostream>
 #include <net/socket_helper.h>
 #include <net/serverlobbythread.h>
 #include <net/serveraccepthelper.h>
@@ -75,9 +76,15 @@ void
 ServerManager::Init(unsigned serverPort, unsigned websocketPort, bool ipv6, bool serverTls, bool websocketTls, int proto, const string &logDir,
 					const string &webSocketResource, const string &webSocketOrigin)
 {
-	GetLobbyThread().Init(logDir);
 #ifdef POKERTH_ENABLE_CT111_ADMISSION
+	if (GetConfig().readConfigInt("ServerRequireAdmissionTicket") != 0) {
+		m_admissionEpochLock.Acquire(
+			GetConfig().readConfigString("ServerAdmissionEpochLockFile"));
+		std::clog << "ct111_admission_epoch_lock=acquired epoch="
+				  << m_admissionEpochLock.EpochHex() << std::endl;
+	}
 #endif
+	GetLobbyThread().Init(logDir);
 
 	// Both listeners present the same certificate. Cleared entries fall back to
 	// the tls/ folder next to the executable (see GetServerTlsCertFile).

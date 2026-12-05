@@ -38,6 +38,9 @@
 #include <list>
 
 #include <game_defs.h>
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+#include <net/ct111admissionepoch.h>
+#endif
 #include <gui/guiinterface.h>
 
 class ServerLobbyThread;
@@ -75,6 +78,10 @@ protected:
 	{
 		return m_gui;
 	}
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	// Declared before IO/listener state so its lock is released last.
+	ct111admission::EpochLock m_admissionEpochLock;
+#endif
 	boost::shared_ptr<boost::asio::io_context> m_ioService;
 	boost::shared_ptr<ServerLobbyThread> m_lobbyThread;
 
