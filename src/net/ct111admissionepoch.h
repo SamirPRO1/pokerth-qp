@@ -11,7 +11,14 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <endian.h>
 #include <unistd.h>
+#include <cstring>
+#include <cstdint>
 
 namespace ct111admission {
 
@@ -20,7 +27,7 @@ namespace ct111admission {
 class EpochLock
 {
 public:
-    EpochLock() : m_fd(-1), m_epoch{} {}
+    EpochLock() : m_fd(-1), m_epoch{}, m_claimId{} {}
     ~EpochLock() { Release(); }
     EpochLock(const EpochLock &) = delete;
     EpochLock &operator=(const EpochLock &) = delete;
@@ -52,9 +59,10 @@ public:
             close(fd);
             throw std::runtime_error("another server owns the admission epoch lock");
         }
-        if (RAND_bytes(m_epoch.data(), static_cast<int>(m_epoch.size())) != 1) {
+        if (RAND_bytes(m_epoch.data(), static_cast<int>(m_epoch.size())) != 1
+                || RAND_bytes(m_claimId.data(), static_cast<int>(m_claimId.size())) != 1) {
             close(fd);
-            throw std::runtime_error("could not generate admission process epoch");
+            throw std::runtime_error("could not generate admission claim identifiers");
         }
         m_fd = fd;
     }
@@ -70,7 +78,125 @@ public:
         return out.str();
     }
 
+
     bool IsHeld() const { return m_fd >= 0; }
+
+    std::uint64_t ClaimOwnerV2(const std::string &socketPath, const std::string &audience) const
+    {
+        if (m_fd < 0 || socketPath.empty() || socketPath.size() >= sizeof(sockaddr_un{}.sun_path)
+                || audience.empty() || audience.size() > 128)
+            throw std::runtime_error("invalid owner claim configuration");
+        for (unsigned char c : audience) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'))
+                throw std::runtime_error("invalid owner claim audience");
+        }
+        const std::string requestId = std::to_string(static_cast<long long>(getpid())) + "-1";
+        const std::string payload = std::string("{\"version\":2,\"operation\":\"claim_owner\",")
+            + "\"request_id\":\"" + requestId + "\",\"audience\":\"" + audience
+            + "\",\"process_epoch\":\"" + Hex(m_epoch) + "\",\"claim_id\":\""
+            + Hex(m_claimId) + "\"}";
+        const std::uint32_t length = htonl(static_cast<std::uint32_t>(payload.size()));
+        std::string frame(reinterpret_cast<const char *>(&length), sizeof(length));
+        frame += payload;
+
+        const int proof = open(("/proc/self/fd/" + std::to_string(m_fd)).c_str(), O_PATH | O_CLOEXEC);
+        if (proof < 0)
+            throw std::runtime_error("O_PATH owner proof unavailable");
+        struct stat lockedInfo, proofInfo;
+        if (fstat(m_fd, &lockedInfo) != 0 || fstat(proof, &proofInfo) != 0
+                || lockedInfo.st_dev != proofInfo.st_dev || lockedInfo.st_ino != proofInfo.st_ino) {
+            close(proof);
+            throw std::runtime_error("O_PATH owner proof inode mismatch");
+        }
+        try {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                try {
+                    const std::uint64_t generation = SendClaim(socketPath, frame, proof);
+                    if (generation != 0) { close(proof); return generation; }
+                } catch (...) {
+                    if (attempt == 1) throw;
+                }
+            }
+        } catch (...) { close(proof); throw; }
+        close(proof);
+        throw std::runtime_error("owner claim was not acknowledged");
+    }
+
+    static std::string Hex(const std::array<unsigned char, 16> &bytes)
+    {
+        std::ostringstream out;
+        out << std::hex << std::setfill('0');
+        for (unsigned char byte : bytes) out << std::setw(2) << static_cast<unsigned>(byte);
+        return out.str();
+    }
+
+    static bool WaitFd(int fd, short events, int timeoutMs)
+    {
+        pollfd descriptor = {fd, events, 0};
+        int result;
+        do { result = poll(&descriptor, 1, timeoutMs); } while (result < 0 && errno == EINTR);
+        return result > 0 && (descriptor.revents & (events | POLLERR | POLLHUP)) != 0;
+    }
+
+    static std::uint64_t SendClaim(const std::string &path, const std::string &frame, int proof)
+    {
+        const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) throw std::runtime_error("owner claim socket unavailable");
+        try {
+            sockaddr_un address{};
+            address.sun_family = AF_UNIX;
+            std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+            if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+                if (errno != EINPROGRESS || !WaitFd(fd, POLLOUT, 1000))
+                    throw std::runtime_error("owner claim connect failed");
+                int error = 0; socklen_t errorSize = sizeof(error);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorSize) != 0 || error != 0)
+                    throw std::runtime_error("owner claim connect failed");
+            }
+            iovec iov = {const_cast<char *>(frame.data()), frame.size()};
+            char control[CMSG_SPACE(sizeof(int))]{};
+            msghdr message{};
+            message.msg_iov = &iov; message.msg_iovlen = 1;
+            message.msg_control = control; message.msg_controllen = sizeof(control);
+            cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+            cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(cmsg), &proof, sizeof(proof));
+            ssize_t sent;
+            do { sent = sendmsg(fd, &message, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+            if (sent <= 0) throw std::runtime_error("owner claim send failed");
+            std::size_t offset = static_cast<std::size_t>(sent);
+            while (offset < frame.size()) {
+                if (!WaitFd(fd, POLLOUT, 1000)) throw std::runtime_error("owner claim send timeout");
+                ssize_t n = send(fd, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n <= 0) throw std::runtime_error("owner claim send failed");
+                offset += static_cast<std::size_t>(n);
+            }
+            shutdown(fd, SHUT_WR);
+            unsigned char response[14]; std::size_t received = 0;
+            while (received < sizeof(response)) {
+                if (!WaitFd(fd, POLLIN, 1000)) throw std::runtime_error("owner claim response timeout");
+                ssize_t n = recv(fd, response + received, sizeof(response) - received, 0);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n <= 0) throw std::runtime_error("owner claim response truncated");
+                received += static_cast<std::size_t>(n);
+            }
+            std::uint32_t bodySize; std::memcpy(&bodySize, response, sizeof(bodySize));
+            if (ntohl(bodySize) != 10 || response[4] != 2 || response[5] != 0)
+                throw std::runtime_error("owner claim rejected");
+            std::uint64_t generation; std::memcpy(&generation, response + 6, sizeof(generation));
+            if (!WaitFd(fd, POLLIN, 1000))
+                throw std::runtime_error("owner claim response terminator timeout");
+            char trailing = 0;
+            if (recv(fd, &trailing, 1, 0) != 0)
+                throw std::runtime_error("owner claim response has trailing bytes");
+            close(fd);
+            return be64toh(generation);
+        } catch (...) { close(fd); throw; }
+    }
+
 
     void Release()
     {
@@ -78,12 +204,14 @@ public:
             close(m_fd);
             m_fd = -1;
             m_epoch.fill(0);
+            m_claimId.fill(0);
         }
     }
 
 private:
     int m_fd;
     std::array<unsigned char, 16> m_epoch;
+    std::array<unsigned char, 16> m_claimId;
 };
 
 } // namespace ct111admission

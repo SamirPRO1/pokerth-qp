@@ -459,6 +459,8 @@ ConfigFile::ConfigFile(char *argv0, bool readonly) : noWriteAccess(readonly)
 	configList.push_back(ConfigInfo("ServerRequireAdmissionTicket", CONFIG_TYPE_INT, "0"));
 	configList.push_back(ConfigInfo("ServerAdmissionSocket", CONFIG_TYPE_STRING, ""));
 	configList.push_back(ConfigInfo("ServerAdmissionEpochLockFile", CONFIG_TYPE_STRING, ""));
+	configList.push_back(ConfigInfo("ServerAdmissionOwnerClaimV2", CONFIG_TYPE_INT, "0"));
+	configList.push_back(ConfigInfo("ServerAdmissionAudience", CONFIG_TYPE_STRING, ""));
 	configList.push_back(ConfigInfo("ServerLimitRankNum", CONFIG_TYPE_INT, "4"));
 	configList.push_back(ConfigInfo("ServerLimitRankPeriod", CONFIG_TYPE_INT, "60"));
 	configList.push_back(ConfigInfo("AndroidUiScalePercent", CONFIG_TYPE_INT, "0")); // 0 = auto (fit to screen), >0 = manual override
