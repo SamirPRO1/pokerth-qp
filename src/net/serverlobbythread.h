@@ -51,6 +51,7 @@
 #include <gamedata.h>
 #ifdef POKERTH_ENABLE_CT111_ADMISSION
 #include <net/ct111admissionasync.h>
+#include <net/ct111admissionepoch.h>
 #endif
 
 #define NET_LOBBY_THREAD_TERMINATE_TIMEOUT_MSEC		20000
@@ -78,6 +79,9 @@ public:
 	virtual ~ServerLobbyThread();
 
 	void Init(const std::string &logDir);
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	void SetAdmissionOwnerLock(ct111admission::EpochLock *lock) { m_admissionOwnerLock = lock; }
+#endif
 	virtual void SignalTermination();
 
 	void AddConnection(boost::shared_ptr<SessionData> sessionData);
@@ -340,6 +344,7 @@ private:
 
 	ct111admission::CompletionGate m_admissionCompletionGate;
 	std::unique_ptr<ct111admission::WorkerPool> m_admissionWorkers;
+	ct111admission::EpochLock *m_admissionOwnerLock = nullptr;
 	std::map<std::uint64_t, PendingTicketAdmission> m_pendingTicketAdmissions;
 #endif
 

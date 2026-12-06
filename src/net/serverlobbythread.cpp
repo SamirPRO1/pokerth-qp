@@ -425,7 +425,7 @@ return true;
 
 bool RedeemAdmissionTicket(const std::string &socketPath, std::string &ticket,
    unsigned &playerDbId, std::string &canonicalName, const std::string &requestId,
-   AdmissionDeadline deadline)
+   int expectedAdapterUid, AdmissionDeadline deadline)
 {
 const auto traceStart = std::chrono::steady_clock::now();
 auto trace = [&](const char *phase) {
@@ -460,6 +460,14 @@ if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorSize) == 0 && error == 0)
 connected = 0;
 }
 trace(connected == 0 ? "connect_done_ok" : "connect_done_failed");
+if (connected == 0 && expectedAdapterUid >= 0) {
+struct ucred peerCredentials = {};
+socklen_t credentialSize = sizeof(peerCredentials);
+if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peerCredentials, &credentialSize) != 0
+        || credentialSize != sizeof(peerCredentials)
+        || peerCredentials.uid != static_cast<uid_t>(expectedAdapterUid))
+connected = -1;
+}
 if (connected == 0) {
 std::string request = std::string("{\"version\":1,\"request_id\":\"") + requestId +
   "\",\"ticket\":\""+ ticket + "\"}";
@@ -1266,13 +1274,32 @@ ServerLobbyThread::StartAdmissionWorkers()
 	if (m_admissionWorkers)
 		return;
 	const std::string socketPath = m_serverConfig.readConfigString("ServerAdmissionSocket");
+	const std::string audience = m_serverConfig.readConfigString("ServerAdmissionAudience");
+	const bool ownerClaimV2 = m_serverConfig.readConfigInt("ServerAdmissionOwnerClaimV2") != 0;
+	const int adapterUid = ownerClaimV2
+			? m_serverConfig.readConfigInt("ServerAdmissionAdapterUid") : -1;
+	ct111admission::EpochLock *ownerLock = m_admissionOwnerLock;
 	boost::weak_ptr<ServerLobbyThread> weakSelf = shared_from_this();
 	boost::shared_ptr<boost::asio::io_context> ioService = m_ioService;
 	m_admissionWorkers.reset(new ct111admission::WorkerPool(
 			2, 16,
-			[socketPath](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result) {
-				result.accepted = RedeemAdmissionTicket(socketPath, job.ticket,
-						result.playerDbId, result.canonicalName, job.requestId, job.deadline)
+			[socketPath, audience, ownerClaimV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result) {
+				bool ownerReady = !ownerClaimV2;
+				if (ownerClaimV2 && ownerLock && ownerLock->IsHeld()) {
+					const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+						job.deadline - ct111admission::Clock::now());
+					if (remaining.count() > 0) {
+						try {
+							ownerLock->ClaimOwnerV2(socketPath, audience, adapterUid, remaining);
+							ownerReady = true;
+						} catch (...) {
+							ownerReady = false;
+						}
+					}
+				}
+				result.accepted = ownerReady && RedeemAdmissionTicket(socketPath, job.ticket,
+						result.playerDbId, result.canonicalName, job.requestId,
+						ownerClaimV2 ? adapterUid : -1, job.deadline)
 					&& ct111admission::Clock::now() < job.deadline;
 				if (!result.accepted) {
 					result.playerDbId = 0;

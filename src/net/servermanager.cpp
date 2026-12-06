@@ -79,16 +79,22 @@ ServerManager::Init(unsigned serverPort, unsigned websocketPort, bool ipv6, bool
 #ifdef POKERTH_ENABLE_CT111_ADMISSION
 	const bool admissionRequired = GetConfig().readConfigInt("ServerRequireAdmissionTicket") != 0;
 	const bool ownerClaimV2 = GetConfig().readConfigInt("ServerAdmissionOwnerClaimV2") != 0;
+	const int admissionAdapterUid = GetConfig().readConfigInt("ServerAdmissionAdapterUid");
 	if (ownerClaimV2 && !admissionRequired)
 		throw std::runtime_error("owner claim v2 requires admission ticket mode");
+	if (ownerClaimV2 && admissionAdapterUid <= 0)
+		throw std::runtime_error("owner claim v2 requires an adapter UID");
 	if (admissionRequired) {
 		m_admissionEpochLock.Acquire(
 			GetConfig().readConfigString("ServerAdmissionEpochLockFile"));
 		if (ownerClaimV2) {
 			const std::uint64_t generation = m_admissionEpochLock.ClaimOwnerV2(
 				GetConfig().readConfigString("ServerAdmissionSocket"),
-				GetConfig().readConfigString("ServerAdmissionAudience"));
-			std::clog << "ct111_admission_owner_claim_v2=committed generation="
+				GetConfig().readConfigString("ServerAdmissionAudience"),
+				admissionAdapterUid);
+			GetLobbyThread().SetAdmissionOwnerLock(&m_admissionEpochLock);
+			std::clog << "ct111_admission_owner_claim_v2=committed epoch="
+					  << m_admissionEpochLock.EpochHex() << " generation="
 					  << generation << std::endl;
 		} else {
 			std::clog << "ct111_admission_epoch_lock=acquired epoch="
