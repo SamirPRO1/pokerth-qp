@@ -1,12 +1,71 @@
 #include "ct111admissionepoch.h"
+#include "ct111admissionasync.h"
 
 #include <cassert>
 #include <cstdlib>
 #include <string>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <unistd.h>
 
 int main()
 {
+    {
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool started = false;
+        bool releaseWork = false;
+        bool cancelDone = false;
+        ct111admission::WorkerPool pool(
+            1, 1,
+            [&](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &,
+                std::function<bool(std::function<void()>)> enqueueCancel) {
+                if (job.sessionId != 1)
+                    return;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    started = true;
+                    ready.notify_all();
+                    ready.wait(lock, [&] { return releaseWork; });
+                }
+                const bool queued = enqueueCancel([&] {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    cancelDone = true;
+                    ready.notify_all();
+                });
+                assert(queued);
+            },
+            [](ct111admission::AdmissionResult &&) {});
+
+        ct111admission::AdmissionJob first;
+        first.sessionId = 1;
+        first.deadline = ct111admission::Clock::now() + std::chrono::seconds(5);
+        assert(pool.Submit(std::move(first)));
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            assert(ready.wait_for(lock, std::chrono::seconds(2), [&] { return started; }));
+        }
+        ct111admission::AdmissionJob queued;
+        queued.sessionId = 2;
+        queued.deadline = ct111admission::Clock::now() + std::chrono::seconds(5);
+        assert(pool.Submit(std::move(queued)));
+        ct111admission::AdmissionJob overflow;
+        overflow.sessionId = 3;
+        overflow.deadline = ct111admission::Clock::now() + std::chrono::seconds(5);
+        assert(!pool.Submit(std::move(overflow)));
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            releaseWork = true;
+        }
+        ready.notify_all();
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            assert(ready.wait_for(lock, std::chrono::seconds(2), [&] { return cancelDone; }));
+        }
+        pool.Stop();
+    }
+
     char directory[] = "/tmp/ct111-attempt-identity-XXXXXX";
     assert(mkdtemp(directory) != nullptr);
     const std::string lockPath = std::string(directory) + "/owner.lock";

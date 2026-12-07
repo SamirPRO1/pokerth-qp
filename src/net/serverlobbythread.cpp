@@ -444,7 +444,8 @@ return true;
 }
 
 void ExerciseAttemptV2(ct111admission::EpochLock *ownerLock, const std::string &socketPath,
-        const std::string &audience, int adapterUid, ct111admission::AdmissionJob &job)
+        const std::string &audience, int adapterUid, ct111admission::AdmissionJob &job,
+        std::function<bool(std::function<void()>)> enqueueCancel)
 {
 if (!ownerLock || !ownerLock->IsHeld() || adapterUid < 0) return;
 try {
@@ -461,14 +462,41 @@ const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audie
 return AttemptAck(response, requestId, state, stateVersion, redeem);
 } catch (...) { return false; }
 };
+auto cancel = [ownerLock, socketPath, audience, adapterUid, ownerGeneration, identity]() {
+for (unsigned retry = 0; retry < 2; ++retry) {
+std::string cancelRequest;
+auto cancelVersion = [&](unsigned expected, unsigned responseVersion) {
+try {
+const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
+        "cancel_attempt", adapterUid, ownerGeneration, identity, "", expected,
+        std::chrono::milliseconds(500), cancelRequest);
+return AttemptAck(response, cancelRequest, "CANCELLED", responseVersion, false);
+} catch (...) { return false; }
+};
+const bool v0 = cancelVersion(0, 1);
+const bool v1 = cancelVersion(1, 2);
+if (v0 && v1) {
+    std::clog << "ct111_cancel_lane=cancelled owner_generation=" << ownerGeneration
+              << " attempt_generation=" << identity.generation << std::endl;
+    return;
+}
+std::this_thread::sleep_for(std::chrono::milliseconds(40 * (retry + 1)));
+}
+std::clog << "ct111_cancel_lane=unresolved epoch=" << ownerLock->EpochHex()
+          << " owner_generation=" << ownerGeneration << " attempt_generation="
+          << identity.generation << "; next owner epoch must reconcile" << std::endl;
+};
 const auto registerBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
 if (registerBudget.count() > 0 && send("register_attempt", "", 0, registerBudget, "REQUESTED", 0, false)) {
 const auto redeemBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
 if (redeemBudget.count() > 0) (void)send("redeem_attempt", job.ticket, 0, redeemBudget, "REDEEMED", 1, true);
 }
-// Best-effort worker compensation. There is no reserved lane; a dead process or unavailable adapter can leave state behind.
-(void)send("cancel_attempt", "", 0, std::chrono::milliseconds(150), "CANCELLED", 1, false);
-(void)send("cancel_attempt", "", 1, std::chrono::milliseconds(150), "CANCELLED", 2, false);
+// Reserved before the lobby accepted this job; compensation never competes with
+// normal admission traffic. If this enqueue fails, the worker records the gap.
+if (!enqueueCancel || !enqueueCancel(std::move(cancel)))
+    std::clog << "ct111_cancel_lane=enqueue_failed epoch=" << ownerLock->EpochHex()
+              << " owner_generation=" << ownerGeneration << " attempt_generation="
+              << identity.generation << std::endl;
 } catch (...) { /* no v1 fallback and no publication */ }
 }
 
@@ -1333,9 +1361,9 @@ ServerLobbyThread::StartAdmissionWorkers()
 	boost::shared_ptr<boost::asio::io_context> ioService = m_ioService;
 	m_admissionWorkers.reset(new ct111admission::WorkerPool(
 			2, 16,
-			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result) {
+			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result, std::function<bool(std::function<void()>)> enqueueCancel) {
 				if (attemptLifecycleV2) {
-					ExerciseAttemptV2(ownerLock, socketPath, audience, adapterUid, job);
+					ExerciseAttemptV2(ownerLock, socketPath, audience, adapterUid, job, std::move(enqueueCancel));
 					result.accepted = false;
 					return;
 				}

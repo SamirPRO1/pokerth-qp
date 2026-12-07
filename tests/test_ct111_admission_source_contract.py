@@ -61,6 +61,14 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertLess(body.index("job.ticket.swap(*raw)"), body.index("m_pendingTicketAdmissions.emplace"))
         self.assertNotRegex(body, r"std::string\s+ticket\s*=")
 
+    def test_cancellation_capacity_is_reserved_before_admission_queueing(self):
+        async_header = (ROOT / "src/net/ct111admissionasync.h").read_text()
+        self.assertIn("class CancellationLane", async_header)
+        self.assertIn("m_cancelLane.Reserve()", async_header)
+        self.assertIn("m_cancelLane.Enqueue", async_header)
+        self.assertIn("m_cancelLane.StopAndDrain()", async_header)
+        self.assertIn("ct111_cancel_lane=unresolved", (ROOT / "src/net/serverlobbythread.cpp").read_text())
+
     def test_adapter_rejects_duplicate_response_fields(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         self.assertIn("fields.size() == tree.size()", source)

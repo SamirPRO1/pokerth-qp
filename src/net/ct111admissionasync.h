@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -120,6 +121,7 @@ struct AdmissionJob
     Deadline deadline{};
     std::string requestId;
     std::string ticket;
+    bool cancelReserved = false;
 
     AdmissionJob() = default;
     AdmissionJob(const AdmissionJob &) = delete;
@@ -130,7 +132,8 @@ struct AdmissionJob
           generation(other.generation),
           deadline(other.deadline),
           requestId(std::move(other.requestId)),
-          ticket(std::move(other.ticket))
+          ticket(std::move(other.ticket)),
+          cancelReserved(other.cancelReserved)
     {
         other.CleanseTicket();
     }
@@ -144,6 +147,7 @@ struct AdmissionJob
             deadline = other.deadline;
             requestId = std::move(other.requestId);
             ticket = std::move(other.ticket);
+            cancelReserved = other.cancelReserved;
             other.CleanseTicket();
         }
         return *this;
@@ -172,17 +176,117 @@ struct AdmissionResult
     std::string requestId;
 };
 
+// Separately serviced bounded control lane. Capacity is reserved before a
+// normal admission job is accepted, so every accepted attempt can enqueue its
+// cleanup without competing with a saturated admission queue.
+class CancellationLane
+{
+public:
+    explicit CancellationLane(std::size_t capacity) : m_capacity(capacity)
+    {
+        if (capacity == 0)
+            throw std::invalid_argument("invalid cancellation lane capacity");
+        try {
+            for (unsigned i = 0; i < 2; ++i)
+                m_workers.emplace_back([this] { Loop(); });
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stopping = true;
+            }
+            m_ready.notify_all();
+            for (std::thread &worker : m_workers)
+                if (worker.joinable()) worker.join();
+            throw;
+        }
+    }
+
+    ~CancellationLane() { StopAndDrain(); }
+
+    bool Reserve()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopping || m_reserved >= m_capacity)
+            return false;
+        ++m_reserved;
+        return true;
+    }
+
+    void Release() noexcept
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_reserved != 0)
+            --m_reserved;
+    }
+
+    bool Enqueue(bool &reservation, std::function<void()> work)
+    {
+        if (!reservation || !work)
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stopping)
+                return false;
+            m_queue.emplace_back(std::move(work));
+            reservation = false;
+        }
+        m_ready.notify_one();
+        return true;
+    }
+
+    void StopAndDrain()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopping = true;
+        }
+        m_ready.notify_all();
+        for (std::thread &worker : m_workers)
+            if (worker.joinable()) worker.join();
+        m_workers.clear();
+    }
+
+private:
+    void Loop()
+    {
+        for (;;) {
+            std::function<void()> work;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_ready.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
+                if (m_queue.empty() && m_stopping)
+                    return;
+                work = std::move(m_queue.front());
+                m_queue.pop_front();
+            }
+            try { work(); }
+            catch (...) { std::clog << "ct111_cancel_lane=work_failed; durable owner-epoch reconciliation required" << std::endl; }
+            Release();
+        }
+    }
+
+    const std::size_t m_capacity;
+    std::mutex m_mutex;
+    std::condition_variable m_ready;
+    std::deque<std::function<void()>> m_queue;
+    std::vector<std::thread> m_workers;
+    std::size_t m_reserved = 0;
+    bool m_stopping = false;
+};
+
 // Fixed worker count and bounded waiting queue. Submit is non-blocking aside
 // from a short mutex hold; Work runs only on workers and Dispatch must hand the
 // result back to the owning event loop.
 class WorkerPool
 {
 public:
-    using Work = std::function<void(AdmissionJob &, AdmissionResult &)>;
+    using Work = std::function<void(AdmissionJob &, AdmissionResult &,
+                                    std::function<bool(std::function<void()>)>)>;
     using Dispatch = std::function<void(AdmissionResult &&)>;
 
     WorkerPool(std::size_t workerCount, std::size_t queueCapacity, Work work, Dispatch dispatch)
-        : m_queueCapacity(queueCapacity), m_work(std::move(work)), m_dispatch(std::move(dispatch))
+        : m_queueCapacity(queueCapacity), m_cancelLane(workerCount + queueCapacity),
+          m_work(std::move(work)), m_dispatch(std::move(dispatch))
     {
         if (workerCount == 0 || queueCapacity == 0 || !m_work || !m_dispatch)
             throw std::invalid_argument("invalid admission worker pool configuration");
@@ -213,9 +317,15 @@ public:
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_stopping || m_queue.size() >= m_queueCapacity)
+            if (m_stopping || m_queue.size() >= m_queueCapacity || !m_cancelLane.Reserve())
                 return false;
-            m_queue.emplace_back(std::move(job));
+            try {
+                m_queue.emplace_back(std::move(job));
+                m_queue.back().cancelReserved = true;
+            } catch (...) {
+                m_cancelLane.Release();
+                throw;
+            }
         }
         m_ready.notify_one();
         return true;
@@ -228,6 +338,8 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             if (!m_stopping) {
                 m_stopping = true;
+                for (const AdmissionJob &job : m_queue)
+                    if (job.cancelReserved) m_cancelLane.Release();
                 m_queue.clear(); // AdmissionJob destructors cleanse queued tickets.
             }
         }
@@ -237,6 +349,7 @@ public:
                 worker.join();
         }
         m_workers.clear();
+        m_cancelLane.StopAndDrain();
     }
 
 private:
@@ -259,12 +372,19 @@ private:
             result.requestId = job.requestId;
             if (Clock::now() < job.deadline) {
                 try {
-                    m_work(job, result);
+                    auto enqueueCancel = [this, &job](std::function<void()> work) {
+                        return m_cancelLane.Enqueue(job.cancelReserved, std::move(work));
+                    };
+                    m_work(job, result, enqueueCancel);
                 } catch (...) {
                     result.accepted = false;
                     result.playerDbId = 0;
                     result.canonicalName.clear();
                 }
+            }
+            if (job.cancelReserved) {
+                m_cancelLane.Release();
+                job.cancelReserved = false;
             }
             if (!IsStopping()) {
                 try {
@@ -277,6 +397,7 @@ private:
     }
 
     const std::size_t m_queueCapacity;
+    CancellationLane m_cancelLane;
     Work m_work;
     Dispatch m_dispatch;
     mutable std::mutex m_mutex;
