@@ -423,6 +423,55 @@ return false;
 return true;
 }
 
+bool AttemptAck(const std::string &response, const std::string &requestId,
+        const std::string &state, unsigned version, bool redeem)
+{
+try {
+boost::property_tree::ptree tree;
+std::istringstream input(response);
+boost::property_tree::read_json(input, tree);
+std::set<std::string> fields;
+for (const auto &item : tree) fields.insert(item.first);
+std::set<std::string> expected = {"version", "request_id", "ok", "state", "state_version"};
+if (redeem) { expected.insert("publishable"); expected.insert("player_id"); expected.insert("username"); }
+if (fields != expected || fields.size() != tree.size() || tree.get<unsigned>("version") != 2
+        || tree.get<std::string>("request_id") != requestId || !tree.get<bool>("ok")
+        || tree.get<std::string>("state") != state || tree.get<unsigned>("state_version") != version) return false;
+if (redeem && (tree.get<bool>("publishable") || tree.get<unsigned>("player_id") == 0
+        || tree.get<std::string>("username").empty())) return false;
+return true;
+} catch (...) { return false; }
+}
+
+void ExerciseAttemptV2(ct111admission::EpochLock *ownerLock, const std::string &socketPath,
+        const std::string &audience, int adapterUid, ct111admission::AdmissionJob &job)
+{
+if (!ownerLock || !ownerLock->IsHeld() || adapterUid < 0) return;
+try {
+const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
+if (remaining.count() <= 0) return;
+const std::uint64_t ownerGeneration = ownerLock->ClaimOwnerV2(socketPath, audience, adapterUid, remaining);
+const auto identity = ownerLock->NewAttemptIdentity();
+std::string requestId;
+auto send = [&](const std::string &operation, const std::string &ticket, unsigned expectedVersion,
+        std::chrono::milliseconds budget, const std::string &state, unsigned stateVersion, bool redeem) {
+try {
+const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience, operation,
+        adapterUid, ownerGeneration, identity, ticket, expectedVersion, budget, requestId);
+return AttemptAck(response, requestId, state, stateVersion, redeem);
+} catch (...) { return false; }
+};
+const auto registerBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
+if (registerBudget.count() > 0 && send("register_attempt", "", 0, registerBudget, "REQUESTED", 0, false)) {
+const auto redeemBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
+if (redeemBudget.count() > 0) (void)send("redeem_attempt", job.ticket, 0, redeemBudget, "REDEEMED", 1, true);
+}
+// Best-effort worker compensation. There is no reserved lane; a dead process or unavailable adapter can leave state behind.
+(void)send("cancel_attempt", "", 0, std::chrono::milliseconds(150), "CANCELLED", 1, false);
+(void)send("cancel_attempt", "", 1, std::chrono::milliseconds(150), "CANCELLED", 2, false);
+} catch (...) { /* no v1 fallback and no publication */ }
+}
+
 bool RedeemAdmissionTicket(const std::string &socketPath, std::string &ticket,
    unsigned &playerDbId, std::string &canonicalName, const std::string &requestId,
    int expectedAdapterUid, AdmissionDeadline deadline)
@@ -1276,6 +1325,7 @@ ServerLobbyThread::StartAdmissionWorkers()
 	const std::string socketPath = m_serverConfig.readConfigString("ServerAdmissionSocket");
 	const std::string audience = m_serverConfig.readConfigString("ServerAdmissionAudience");
 	const bool ownerClaimV2 = m_serverConfig.readConfigInt("ServerAdmissionOwnerClaimV2") != 0;
+	const bool attemptLifecycleV2 = m_serverConfig.readConfigInt("ServerAdmissionAttemptLifecycleV2") != 0;
 	const int adapterUid = ownerClaimV2
 			? m_serverConfig.readConfigInt("ServerAdmissionAdapterUid") : -1;
 	ct111admission::EpochLock *ownerLock = m_admissionOwnerLock;
@@ -1283,7 +1333,12 @@ ServerLobbyThread::StartAdmissionWorkers()
 	boost::shared_ptr<boost::asio::io_context> ioService = m_ioService;
 	m_admissionWorkers.reset(new ct111admission::WorkerPool(
 			2, 16,
-			[socketPath, audience, ownerClaimV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result) {
+			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result) {
+				if (attemptLifecycleV2) {
+					ExerciseAttemptV2(ownerLock, socketPath, audience, adapterUid, job);
+					result.accepted = false;
+					return;
+				}
 				bool ownerReady = !ownerClaimV2;
 				if (ownerClaimV2 && ownerLock && ownerLock->IsHeld()) {
 					const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(

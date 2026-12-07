@@ -19,6 +19,19 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertRegex(official_cmake, r'if\(POKERTH_ENABLE_CT111_ADMISSION\)\s+target_compile_definitions\(pokerth_official_server PRIVATE POKERTH_ENABLE_CT111_ADMISSION\)')
         self.assertNotIn("POKERTH_ENABLE_CT111_ADMISSION", dedicated_cmake)
 
+    def test_attempt_lifecycle_gate_is_default_off_and_fails_closed(self):
+        config = (ROOT / "src/config/configfile.cpp").read_text()
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        self.assertIn('ServerAdmissionAttemptLifecycleV2", CONFIG_TYPE_INT, "0"', config)
+        start = source.index("if (attemptLifecycleV2) {")
+        end = source.index("bool ownerReady", start)
+        guarded = source[start:end]
+        self.assertIn("ExerciseAttemptV2", guarded)
+        self.assertIn("result.accepted = false", guarded)
+        self.assertIn("return;", guarded)
+        self.assertIn('"publishable"', source)
+        self.assertIn('"cancel_attempt"', source)
+
     def test_pending_session_cannot_process_more_client_packets(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         start = source.index("ServerLobbyThread::HandlePacket(")

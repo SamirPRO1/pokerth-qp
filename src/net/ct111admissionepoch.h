@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cstdint>
 #include <chrono>
+#include <mutex>
 
 namespace ct111admission {
 
@@ -28,7 +29,8 @@ namespace ct111admission {
 class EpochLock
 {
 public:
-    EpochLock() : m_fd(-1), m_epoch{}, m_claimId{} {}
+    EpochLock() : m_fd(-1), m_epoch{}, m_claimId{},
+                  m_nextAttemptGeneration(0), m_nextRequestSequence(1) {}
     ~EpochLock() { Release(); }
     EpochLock(const EpochLock &) = delete;
     EpochLock &operator=(const EpochLock &) = delete;
@@ -81,6 +83,99 @@ public:
 
 
     bool IsHeld() const { return m_fd >= 0; }
+
+    struct AttemptIdentity {
+        std::array<unsigned char, 16> id;
+        std::uint64_t generation;
+    };
+
+    AttemptIdentity NewAttemptIdentity()
+    {
+        if (m_fd < 0)
+            throw std::logic_error("admission epoch lock is not held");
+        AttemptIdentity identity{};
+        if (RAND_bytes(identity.id.data(), static_cast<int>(identity.id.size())) != 1)
+            throw std::runtime_error("could not generate attempt identifier");
+        std::lock_guard<std::mutex> guard(m_identityMutex);
+        if (m_nextAttemptGeneration == UINT64_MAX)
+            throw std::overflow_error("attempt generation exhausted for owner epoch");
+        identity.generation = ++m_nextAttemptGeneration;
+        return identity;
+    }
+
+    std::string SendAttemptOperationV2(
+            const std::string &socketPath, const std::string &audience,
+            const std::string &operation, int expectedAdapterUid,
+            std::uint64_t ownerGeneration, const AttemptIdentity &attempt,
+            const std::string &ticket, unsigned expectedVersion,
+            std::chrono::milliseconds budget, std::string &requestId) const
+    {
+        if (m_fd < 0 || ownerGeneration == 0 || attempt.generation == 0
+                || audience.empty() || audience.size() > 128 || expectedAdapterUid < 0
+                || socketPath.empty() || socketPath.size() >= sizeof(sockaddr_un{}.sun_path)
+                || budget.count() <= 0)
+            throw std::runtime_error("invalid attempt IPC configuration");
+        if (operation != "register_attempt" && operation != "redeem_attempt"
+                && operation != "cancel_attempt")
+            throw std::runtime_error("invalid attempt IPC operation");
+        if ((operation == "redeem_attempt" && ticket.size() != 43)
+                || (operation != "redeem_attempt" && !ticket.empty())
+                || (operation == "cancel_attempt" && expectedVersion > 1))
+            throw std::runtime_error("invalid attempt IPC values");
+        for (unsigned char c : audience) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'))
+                throw std::runtime_error("invalid attempt IPC audience");
+        }
+        for (unsigned char c : ticket) {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+                throw std::runtime_error("invalid attempt IPC ticket");
+        }
+        {
+            std::lock_guard<std::mutex> guard(m_identityMutex);
+            if (m_nextRequestSequence == UINT64_MAX)
+                throw std::overflow_error("attempt IPC request sequence exhausted");
+            requestId = std::to_string(static_cast<long long>(getpid())) + "-"
+                + std::to_string(++m_nextRequestSequence);
+        }
+        std::string payload = std::string("{\"version\":2,\"operation\":\"")
+            + operation + "\",\"request_id\":\"" + requestId
+            + "\",\"audience\":\"" + audience
+            + "\",\"process_epoch\":\"" + Hex(m_epoch)
+            + "\",\"owner_generation\":" + std::to_string(ownerGeneration)
+            + ",\"attempt_id\":\"" + Hex(attempt.id)
+            + "\",\"attempt_generation\":" + std::to_string(attempt.generation);
+        if (operation == "redeem_attempt")
+            payload += ",\"ticket\":\"" + ticket + "\"";
+        else if (operation == "cancel_attempt")
+            payload += ",\"expected_version\":" + std::to_string(expectedVersion);
+        payload += "}";
+        if (payload.size() > 4096)
+            throw std::runtime_error("attempt IPC request exceeds limit");
+        const std::uint32_t networkLength = htonl(static_cast<std::uint32_t>(payload.size()));
+        std::string frame(reinterpret_cast<const char *>(&networkLength), sizeof(networkLength));
+        frame += payload;
+        const int proof = open(("/proc/self/fd/" + std::to_string(m_fd)).c_str(), O_PATH | O_CLOEXEC);
+        if (proof < 0)
+            throw std::runtime_error("O_PATH attempt proof unavailable");
+        struct stat lockedInfo, proofInfo;
+        if (fstat(m_fd, &lockedInfo) != 0 || fstat(proof, &proofInfo) != 0
+                || lockedInfo.st_dev != proofInfo.st_dev || lockedInfo.st_ino != proofInfo.st_ino) {
+            close(proof);
+            throw std::runtime_error("O_PATH attempt proof inode mismatch");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        try {
+            std::string response = SendAttemptFrame(
+                socketPath, frame, proof, expectedAdapterUid, deadline);
+            close(proof);
+            return response;
+        } catch (...) {
+            close(proof);
+            throw;
+        }
+    }
 
     std::uint64_t ClaimOwnerV2(
             const std::string &socketPath, const std::string &audience,
@@ -233,6 +328,94 @@ public:
     }
 
 
+    static std::string SendAttemptFrame(
+            const std::string &path, const std::string &frame, int proof,
+            int expectedAdapterUid, std::chrono::steady_clock::time_point deadline)
+    {
+        const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) throw std::runtime_error("attempt IPC socket unavailable");
+        try {
+            sockaddr_un address{};
+            address.sun_family = AF_UNIX;
+            std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+            if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+                if ((errno != EINPROGRESS && errno != EAGAIN)
+                        || !WaitFd(fd, POLLOUT, deadline))
+                    throw std::runtime_error("attempt IPC connect failed");
+                int error = 0; socklen_t errorSize = sizeof(error);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorSize) != 0 || error != 0)
+                    throw std::runtime_error("attempt IPC connect failed");
+            }
+            struct ucred peerCredentials{};
+            socklen_t credentialSize = sizeof(peerCredentials);
+            if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED,
+                           &peerCredentials, &credentialSize) != 0
+                    || credentialSize != sizeof(peerCredentials)
+                    || peerCredentials.uid != static_cast<uid_t>(expectedAdapterUid))
+                throw std::runtime_error("attempt IPC adapter peer rejected");
+            iovec iov = {const_cast<char *>(frame.data()), frame.size()};
+            char control[CMSG_SPACE(sizeof(int))]{};
+            msghdr message{};
+            message.msg_iov = &iov; message.msg_iovlen = 1;
+            message.msg_control = control; message.msg_controllen = sizeof(control);
+            cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+            cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(cmsg), &proof, sizeof(proof));
+            ssize_t sent;
+            for (;;) {
+                sent = sendmsg(fd, &message, MSG_NOSIGNAL);
+                if (sent >= 0) break;
+                if (errno == EINTR) continue;
+                if ((errno == EAGAIN || errno == EWOULDBLOCK) && WaitFd(fd, POLLOUT, deadline))
+                    continue;
+                throw std::runtime_error("attempt IPC send failed");
+            }
+            if (sent <= 0) throw std::runtime_error("attempt IPC send failed");
+            std::size_t offset = static_cast<std::size_t>(sent);
+            while (offset < frame.size()) {
+                if (!WaitFd(fd, POLLOUT, deadline))
+                    throw std::runtime_error("attempt IPC send timeout");
+                ssize_t n = send(fd, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n <= 0) throw std::runtime_error("attempt IPC send failed");
+                offset += static_cast<std::size_t>(n);
+            }
+            shutdown(fd, SHUT_WR);
+            std::uint32_t responseLength = 0;
+            std::size_t received = 0;
+            while (received < sizeof(responseLength)) {
+                if (!WaitFd(fd, POLLIN, deadline))
+                    throw std::runtime_error("attempt IPC response timeout");
+                ssize_t n = recv(fd, reinterpret_cast<char *>(&responseLength) + received,
+                                 sizeof(responseLength) - received, 0);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n <= 0) throw std::runtime_error("attempt IPC response truncated");
+                received += static_cast<std::size_t>(n);
+            }
+            responseLength = ntohl(responseLength);
+            if (responseLength == 0 || responseLength > 1024)
+                throw std::runtime_error("attempt IPC response length invalid");
+            std::string response(responseLength, '\0');
+            received = 0;
+            while (received < response.size()) {
+                if (!WaitFd(fd, POLLIN, deadline))
+                    throw std::runtime_error("attempt IPC response body timeout");
+                ssize_t n = recv(fd, &response[received], response.size() - received, 0);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (n <= 0) throw std::runtime_error("attempt IPC response body truncated");
+                received += static_cast<std::size_t>(n);
+            }
+            if (!WaitFd(fd, POLLIN, deadline))
+                throw std::runtime_error("attempt IPC response terminator timeout");
+            char trailing = 0;
+            if (recv(fd, &trailing, 1, 0) != 0)
+                throw std::runtime_error("attempt IPC response has trailing bytes");
+            close(fd);
+            return response;
+        } catch (...) { close(fd); throw; }
+    }
+
     void Release()
     {
         if (m_fd >= 0) {
@@ -247,6 +430,9 @@ private:
     int m_fd;
     std::array<unsigned char, 16> m_epoch;
     std::array<unsigned char, 16> m_claimId;
+    mutable std::mutex m_identityMutex;
+    std::uint64_t m_nextAttemptGeneration;
+    mutable std::uint64_t m_nextRequestSequence;
 };
 
 } // namespace ct111admission
