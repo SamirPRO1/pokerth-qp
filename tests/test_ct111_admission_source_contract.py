@@ -32,6 +32,22 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertIn('"publishable"', source)
         self.assertIn('"cancel_attempt"', source)
 
+    def test_attempt_path_stays_nonpublishing_until_exact_close_ipc_is_wired(self):
+        source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
+        epoch = (ROOT / "src/net/ct111admissionepoch.h").read_text()
+        start = source.index("if (attemptLifecycleV2) {")
+        end = source.index("bool ownerReady", start)
+        attempt_path = source[start:end]
+        self.assertIn("ExerciseAttemptV2", attempt_path)
+        self.assertIn("result.accepted = false", attempt_path)
+        self.assertNotIn('"activate_attempt"', epoch)
+        self.assertNotIn('"close_attempt"', epoch)
+        self.assertNotIn('"activate_attempt"', source)
+        self.assertNotIn('"close_attempt"', source)
+        ack_start = source.index("bool AttemptAck(")
+        ack_end = source.index("void ExerciseAttemptV2(", ack_start)
+        self.assertIn("tree.get<bool>(\"publishable\")", source[ack_start:ack_end])
+
     def test_pending_session_cannot_process_more_client_packets(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         start = source.index("ServerLobbyThread::HandlePacket(")
@@ -67,7 +83,7 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertIn("m_cancelLane.Reserve()", async_header)
         self.assertIn("m_cancelLane.Enqueue", async_header)
         self.assertIn("m_cancelLane.StopAndDrain()", async_header)
-        self.assertIn("ct111_cancel_lane=unresolved", (ROOT / "src/net/serverlobbythread.cpp").read_text())
+        self.assertIn("ct111_cancel_lane=inflight_unresolved_on_shutdown", async_header)
 
     def test_adapter_rejects_duplicate_response_fields(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
