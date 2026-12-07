@@ -219,7 +219,7 @@ public:
             --m_reserved;
     }
 
-    bool Enqueue(bool &reservation, std::function<void()> work)
+    bool Enqueue(bool &reservation, std::function<bool()> work)
     {
         if (!reservation || !work)
             return false;
@@ -236,10 +236,19 @@ public:
 
     void StopAndDrain()
     {
+        std::size_t abandoned = 0;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_stopping = true;
+            if (!m_stopping) {
+                m_stopping = true;
+                abandoned = m_queue.size();
+                m_queue.clear();
+                m_reserved = abandoned > m_reserved ? 0 : m_reserved - abandoned;
+            }
         }
+        if (abandoned != 0)
+            std::clog << "ct111_cancel_lane=queued_unresolved_on_shutdown count="
+                      << abandoned << "; next owner epoch must reconcile" << std::endl;
         m_ready.notify_all();
         for (std::thread &worker : m_workers)
             if (worker.joinable()) worker.join();
@@ -250,7 +259,7 @@ private:
     void Loop()
     {
         for (;;) {
-            std::function<void()> work;
+            std::function<bool()> work;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_ready.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
@@ -259,8 +268,29 @@ private:
                 work = std::move(m_queue.front());
                 m_queue.pop_front();
             }
-            try { work(); }
-            catch (...) { std::clog << "ct111_cancel_lane=work_failed; durable owner-epoch reconciliation required" << std::endl; }
+            std::chrono::milliseconds retryDelay(100);
+            for (;;) {
+                bool complete = false;
+                try { complete = work(); }
+                catch (...) {
+                    std::clog << "ct111_cancel_lane=retryable_work_failure" << std::endl;
+                }
+                if (complete)
+                    break;
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if (m_stopping) {
+                    std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
+                              << "next owner epoch must reconcile" << std::endl;
+                    break;
+                }
+                m_ready.wait_for(lock, retryDelay, [this] { return m_stopping; });
+                retryDelay = std::min(retryDelay * 2, std::chrono::milliseconds(1000));
+                if (m_stopping) {
+                    std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
+                              << "next owner epoch must reconcile" << std::endl;
+                    break;
+                }
+            }
             Release();
         }
     }
@@ -268,7 +298,7 @@ private:
     const std::size_t m_capacity;
     std::mutex m_mutex;
     std::condition_variable m_ready;
-    std::deque<std::function<void()>> m_queue;
+    std::deque<std::function<bool()>> m_queue;
     std::vector<std::thread> m_workers;
     std::size_t m_reserved = 0;
     bool m_stopping = false;
@@ -281,7 +311,7 @@ class WorkerPool
 {
 public:
     using Work = std::function<void(AdmissionJob &, AdmissionResult &,
-                                    std::function<bool(std::function<void()>)>)>;
+                                    std::function<bool(std::function<bool()>)>)>;
     using Dispatch = std::function<void(AdmissionResult &&)>;
 
     WorkerPool(std::size_t workerCount, std::size_t queueCapacity, Work work, Dispatch dispatch)
@@ -372,7 +402,7 @@ private:
             result.requestId = job.requestId;
             if (Clock::now() < job.deadline) {
                 try {
-                    auto enqueueCancel = [this, &job](std::function<void()> work) {
+                    auto enqueueCancel = [this, &job](std::function<bool()> work) {
                         return m_cancelLane.Enqueue(job.cancelReserved, std::move(work));
                     };
                     m_work(job, result, enqueueCancel);

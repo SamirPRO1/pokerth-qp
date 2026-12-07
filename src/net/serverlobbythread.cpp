@@ -445,7 +445,7 @@ return true;
 
 void ExerciseAttemptV2(ct111admission::EpochLock *ownerLock, const std::string &socketPath,
         const std::string &audience, int adapterUid, ct111admission::AdmissionJob &job,
-        std::function<bool(std::function<void()>)> enqueueCancel)
+        std::function<bool(std::function<bool()>)> enqueueCancel)
 {
 if (!ownerLock || !ownerLock->IsHeld() || adapterUid < 0) return;
 try {
@@ -462,9 +462,33 @@ const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audie
 return AttemptAck(response, requestId, state, stateVersion, redeem);
 } catch (...) { return false; }
 };
-auto cancel = [ownerLock, socketPath, audience, adapterUid, ownerGeneration, identity]() {
-for (unsigned retry = 0; retry < 2; ++retry) {
 std::string cancelRequest;
+auto cancel = [ownerLock, socketPath, audience, adapterUid, ownerGeneration,
+               identity, cancelRequest]() mutable {
+try {
+    const std::uint64_t attachedGeneration = ownerLock->ClaimOwnerV2(
+            socketPath, audience, adapterUid, std::chrono::milliseconds(500));
+    if (attachedGeneration != ownerGeneration) {
+        std::clog << "ct111_cancel_lane=owner_generation_mismatch" << std::endl;
+        return false;
+    }
+} catch (const std::exception &error) {
+    const std::string message(error.what());
+    const char *reason = "other";
+    if (message == "owner claim connect failed") reason = "connect";
+    else if (message == "owner claim adapter peer rejected") reason = "peer";
+    else if (message == "owner claim response timeout"
+             || message == "owner claim response terminator timeout") reason = "response_timeout";
+    else if (message == "owner claim response truncated") reason = "response_truncated";
+    else if (message == "owner claim rejected") reason = "adapter_rejected";
+    else if (message == "owner claim send timeout" || message == "owner claim send failed")
+        reason = "send";
+    std::clog << "ct111_cancel_lane=owner_reattach_failed_" << reason << std::endl;
+    return false;
+} catch (...) {
+    std::clog << "ct111_cancel_lane=owner_reattach_failed_other" << std::endl;
+    return false;
+}
 auto cancelVersion = [&](unsigned expected, unsigned responseVersion) {
 try {
 const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
@@ -475,16 +499,14 @@ return AttemptAck(response, cancelRequest, "CANCELLED", responseVersion, false);
 };
 const bool v0 = cancelVersion(0, 1);
 const bool v1 = cancelVersion(1, 2);
+std::clog << "ct111_cancel_round=v0_" << (v0 ? 1 : 0)
+          << "_v1_" << (v1 ? 1 : 0) << std::endl;
 if (v0 && v1) {
     std::clog << "ct111_cancel_lane=cancelled owner_generation=" << ownerGeneration
               << " attempt_generation=" << identity.generation << std::endl;
-    return;
+    return true;
 }
-std::this_thread::sleep_for(std::chrono::milliseconds(40 * (retry + 1)));
-}
-std::clog << "ct111_cancel_lane=unresolved epoch=" << ownerLock->EpochHex()
-          << " owner_generation=" << ownerGeneration << " attempt_generation="
-          << identity.generation << "; next owner epoch must reconcile" << std::endl;
+return false;
 };
 const auto registerBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
 if (registerBudget.count() > 0 && send("register_attempt", "", 0, registerBudget, "REQUESTED", 0, false)) {
@@ -1361,7 +1383,7 @@ ServerLobbyThread::StartAdmissionWorkers()
 	boost::shared_ptr<boost::asio::io_context> ioService = m_ioService;
 	m_admissionWorkers.reset(new ct111admission::WorkerPool(
 			2, 16,
-			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result, std::function<bool(std::function<void()>)> enqueueCancel) {
+			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result, std::function<bool(std::function<bool()>)> enqueueCancel) {
 				if (attemptLifecycleV2) {
 					ExerciseAttemptV2(ownerLock, socketPath, audience, adapterUid, job, std::move(enqueueCancel));
 					result.accepted = false;
