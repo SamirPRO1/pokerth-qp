@@ -85,6 +85,7 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertIn("m_cancelLane.Enqueue", async_header)
         self.assertIn("m_cancelLane.StopAndDrain()", async_header)
         self.assertIn("ct111_cancel_lane=inflight_unresolved_on_shutdown", async_header)
+        self.assertIn("ct111_cancel_lane=retry_budget_exhausted", async_header)
 
     def test_adapter_rejects_duplicate_response_fields(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()

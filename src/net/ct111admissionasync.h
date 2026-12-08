@@ -269,6 +269,7 @@ private:
                 m_queue.pop_front();
             }
             std::chrono::milliseconds retryDelay(100);
+            unsigned retryRounds = 0;
             for (;;) {
                 bool complete = false;
                 try { complete = work(); }
@@ -277,6 +278,11 @@ private:
                 }
                 if (complete)
                     break;
+                if (++retryRounds >= 8) {
+                    std::clog << "ct111_cancel_lane=retry_budget_exhausted; "
+                              << "next owner epoch must reconcile" << std::endl;
+                    break;
+                }
                 std::unique_lock<std::mutex> lock(m_mutex);
                 if (m_stopping) {
                     std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
