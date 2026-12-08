@@ -103,12 +103,23 @@ public:
         return identity;
     }
 
+    std::string NewSessionIdentity() const
+    {
+        if (m_fd < 0)
+            throw std::logic_error("admission epoch lock is not held");
+        std::array<unsigned char, 16> identity{};
+        if (RAND_bytes(identity.data(), static_cast<int>(identity.size())) != 1)
+            throw std::runtime_error("could not generate session identity");
+        return Hex(identity);
+    }
+
     std::string SendAttemptOperationV2(
             const std::string &socketPath, const std::string &audience,
             const std::string &operation, int expectedAdapterUid,
             std::uint64_t ownerGeneration, const AttemptIdentity &attempt,
             const std::string &ticket, unsigned expectedVersion,
-            std::chrono::milliseconds budget, std::string &requestId) const
+            std::chrono::milliseconds budget, std::string &requestId,
+            const std::string &sessionIdentity = std::string()) const
     {
         if (m_fd < 0 || ownerGeneration == 0 || attempt.generation == 0
                 || audience.empty() || audience.size() > 128 || expectedAdapterUid < 0
@@ -116,12 +127,21 @@ public:
                 || budget.count() <= 0)
             throw std::runtime_error("invalid attempt IPC configuration");
         if (operation != "register_attempt" && operation != "redeem_attempt"
-                && operation != "cancel_attempt")
+                && operation != "cancel_attempt" && operation != "activate_attempt"
+                && operation != "close_attempt" && operation != "query_attempt")
             throw std::runtime_error("invalid attempt IPC operation");
         if ((operation == "redeem_attempt" && ticket.size() != 43)
                 || (operation != "redeem_attempt" && !ticket.empty())
-                || (operation == "cancel_attempt" && expectedVersion > 1))
+                || (operation == "cancel_attempt" && expectedVersion > 1)
+                || ((operation == "activate_attempt" || operation == "close_attempt")
+                    != (sessionIdentity.size() == 32))
+                || ((operation != "activate_attempt" && operation != "close_attempt")
+                    && !sessionIdentity.empty()))
             throw std::runtime_error("invalid attempt IPC values");
+        for (unsigned char c : sessionIdentity) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                throw std::runtime_error("invalid attempt session identity");
+        }
         for (unsigned char c : audience) {
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
                     || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'))
@@ -150,6 +170,8 @@ public:
             payload += ",\"ticket\":\"" + ticket + "\"";
         else if (operation == "cancel_attempt")
             payload += ",\"expected_version\":" + std::to_string(expectedVersion);
+        else if (operation == "activate_attempt" || operation == "close_attempt")
+            payload += ",\"session_identity\":\"" + sessionIdentity + "\"";
         payload += "}";
         if (payload.size() > 4096)
             throw std::runtime_error("attempt IPC request exceeds limit");

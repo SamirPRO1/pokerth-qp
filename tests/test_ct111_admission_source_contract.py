@@ -32,7 +32,7 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertIn('"publishable"', source)
         self.assertIn('"cancel_attempt"', source)
 
-    def test_attempt_path_stays_nonpublishing_until_exact_close_ipc_is_wired(self):
+    def test_attempt_path_has_exact_lifecycle_ipc_but_stays_nonpublishing(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         epoch = (ROOT / "src/net/ct111admissionepoch.h").read_text()
         start = source.index("if (attemptLifecycleV2) {")
@@ -40,10 +40,11 @@ class AdmissionSourceContractTests(unittest.TestCase):
         attempt_path = source[start:end]
         self.assertIn("ExerciseAttemptV2", attempt_path)
         self.assertIn("result.accepted = false", attempt_path)
-        self.assertNotIn('"activate_attempt"', epoch)
-        self.assertNotIn('"close_attempt"', epoch)
-        self.assertNotIn('"activate_attempt"', source)
-        self.assertNotIn('"close_attempt"', source)
+        for operation in ("activate_attempt", "close_attempt", "query_attempt"):
+            self.assertIn('"' + operation + '"', epoch)
+            self.assertIn('"' + operation + '"', source)
+        self.assertIn("NewSessionIdentity", epoch)
+        self.assertIn("ct111_lifecycle_reconcile=state_", source)
         ack_start = source.index("bool AttemptAck(")
         ack_end = source.index("void ExerciseAttemptV2(", ack_start)
         self.assertIn("tree.get<bool>(\"publishable\")", source[ack_start:ack_end])

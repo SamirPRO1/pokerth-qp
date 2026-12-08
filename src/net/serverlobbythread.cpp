@@ -424,7 +424,8 @@ return true;
 }
 
 bool AttemptAck(const std::string &response, const std::string &requestId,
-        const std::string &state, unsigned version, bool redeem)
+        const std::string &state, unsigned version, bool redeem,
+        const std::string &sessionIdentity = std::string())
 {
 try {
 boost::property_tree::ptree tree;
@@ -434,11 +435,13 @@ std::set<std::string> fields;
 for (const auto &item : tree) fields.insert(item.first);
 std::set<std::string> expected = {"version", "request_id", "ok", "state", "state_version"};
 if (redeem) { expected.insert("publishable"); expected.insert("player_id"); expected.insert("username"); }
+if (!sessionIdentity.empty()) expected.insert("session_identity");
 if (fields != expected || fields.size() != tree.size() || tree.get<unsigned>("version") != 2
         || tree.get<std::string>("request_id") != requestId || !tree.get<bool>("ok")
         || tree.get<std::string>("state") != state || tree.get<unsigned>("state_version") != version) return false;
 if (redeem && (tree.get<bool>("publishable") || tree.get<unsigned>("player_id") == 0
         || tree.get<std::string>("username").empty())) return false;
+if (!sessionIdentity.empty() && tree.get<std::string>("session_identity") != sessionIdentity) return false;
 return true;
 } catch (...) { return false; }
 }
@@ -453,18 +456,21 @@ const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(job
 if (remaining.count() <= 0) return;
 const std::uint64_t ownerGeneration = ownerLock->ClaimOwnerV2(socketPath, audience, adapterUid, remaining);
 const auto identity = ownerLock->NewAttemptIdentity();
+const std::string sessionIdentity = ownerLock->NewSessionIdentity();
 std::string requestId;
 auto send = [&](const std::string &operation, const std::string &ticket, unsigned expectedVersion,
-        std::chrono::milliseconds budget, const std::string &state, unsigned stateVersion, bool redeem) {
+        std::chrono::milliseconds budget, const std::string &state, unsigned stateVersion,
+        bool redeem, const std::string &expectedSessionIdentity) {
 try {
 const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience, operation,
-        adapterUid, ownerGeneration, identity, ticket, expectedVersion, budget, requestId);
-return AttemptAck(response, requestId, state, stateVersion, redeem);
+        adapterUid, ownerGeneration, identity, ticket, expectedVersion, budget, requestId,
+        expectedSessionIdentity);
+return AttemptAck(response, requestId, state, stateVersion, redeem, expectedSessionIdentity);
 } catch (...) { return false; }
 };
 std::string cancelRequest;
 auto cancel = [ownerLock, socketPath, audience, adapterUid, ownerGeneration,
-               identity, cancelRequest]() mutable {
+               identity, sessionIdentity, cancelRequest]() mutable {
 try {
     const std::uint64_t attachedGeneration = ownerLock->ClaimOwnerV2(
             socketPath, audience, adapterUid, std::chrono::milliseconds(500));
@@ -489,29 +495,72 @@ try {
     std::clog << "ct111_cancel_lane=owner_reattach_failed_other" << std::endl;
     return false;
 }
+std::string queryRequest;
+auto readState = [&]() -> std::string {
+    try {
+        const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
+                "query_attempt", adapterUid, ownerGeneration, identity, "", 0,
+                std::chrono::milliseconds(500), queryRequest);
+        boost::property_tree::ptree tree;
+        std::istringstream input(response);
+        boost::property_tree::read_json(input, tree);
+        std::set<std::string> fields;
+        for (const auto &item : tree) fields.insert(item.first);
+        const std::set<std::string> expected = {"version", "request_id", "ok", "state",
+                "state_version", "attempt_generation", "session_identity"};
+        if (fields != expected || fields.size() != tree.size()
+                || tree.get<unsigned>("version") != 2
+                || tree.get<std::string>("request_id") != queryRequest
+                || !tree.get<bool>("ok")) return "UNRESOLVED";
+        const auto generation = tree.get<std::uint64_t>("attempt_generation");
+        if (generation == 0) return "MISSING";
+        if (generation != identity.generation) return "UNRESOLVED";
+        const std::string stored = tree.get<std::string>("session_identity");
+        if ((tree.get<std::string>("state") == "ACTIVE"
+                || tree.get<std::string>("state") == "CLOSED")
+                && stored != sessionIdentity) return "UNRESOLVED";
+        return tree.get<std::string>("state");
+    } catch (...) { return "UNRESOLVED"; }
+};
 auto cancelVersion = [&](unsigned expected, unsigned responseVersion) {
 try {
 const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
         "cancel_attempt", adapterUid, ownerGeneration, identity, "", expected,
-        std::chrono::milliseconds(500), cancelRequest);
+std::chrono::milliseconds(500), cancelRequest);
 return AttemptAck(response, cancelRequest, "CANCELLED", responseVersion, false);
 } catch (...) { return false; }
 };
-const bool v0 = cancelVersion(0, 1);
-const bool v1 = cancelVersion(1, 2);
-std::clog << "ct111_cancel_round=v0_" << (v0 ? 1 : 0)
-          << "_v1_" << (v1 ? 1 : 0) << std::endl;
-if (v0 && v1) {
-    std::clog << "ct111_cancel_lane=cancelled owner_generation=" << ownerGeneration
+const std::string state = readState();
+bool resolved = (state == "CANCELLED" || state == "CLOSED");
+if (state == "ACTIVE")
+    try {
+        const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
+                "close_attempt", adapterUid, ownerGeneration, identity, "", 0,
+                std::chrono::milliseconds(500), cancelRequest, sessionIdentity);
+        resolved = AttemptAck(response, cancelRequest, "CLOSED", 3, false, sessionIdentity);
+    } catch (...) { resolved = false; }
+else if (state == "MISSING" || state == "REQUESTED") resolved = cancelVersion(0, 1);
+else if (state == "REDEEMED") resolved = cancelVersion(1, 2);
+std::clog << "ct111_lifecycle_reconcile=state_" << state
+          << " resolved=" << (resolved ? 1 : 0) << std::endl;
+if (resolved) {
+    std::clog << "ct111_lifecycle=closed_or_cancelled owner_generation=" << ownerGeneration
               << " attempt_generation=" << identity.generation << std::endl;
     return true;
 }
 return false;
 };
 const auto registerBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
-if (registerBudget.count() > 0 && send("register_attempt", "", 0, registerBudget, "REQUESTED", 0, false)) {
+bool redeemed = false;
+if (registerBudget.count() > 0 && send("register_attempt", "", 0, registerBudget, "REQUESTED", 0, false, "")) {
 const auto redeemBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
-if (redeemBudget.count() > 0) (void)send("redeem_attempt", job.ticket, 0, redeemBudget, "REDEEMED", 1, true);
+if (redeemBudget.count() > 0)
+    redeemed = send("redeem_attempt", job.ticket, 0, redeemBudget, "REDEEMED", 1, true, "");
+if (redeemed) {
+    const auto activateBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
+    if (activateBudget.count() > 0)
+        (void)send("activate_attempt", "", 0, activateBudget, "ACTIVE", 2, false, sessionIdentity);
+}
 }
 // Reserved before the lobby accepted this job; compensation never competes with
 // normal admission traffic. If this enqueue fails, the worker records the gap.
