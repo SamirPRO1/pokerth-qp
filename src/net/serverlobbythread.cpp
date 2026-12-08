@@ -532,14 +532,30 @@ return AttemptAck(response, cancelRequest, "CANCELLED", responseVersion, false);
 };
 const std::string state = readState();
 bool resolved = (state == "CANCELLED" || state == "CLOSED");
-if (state == "ACTIVE")
-    try {
-        const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
-                "close_attempt", adapterUid, ownerGeneration, identity, "", 0,
-                std::chrono::milliseconds(500), cancelRequest, sessionIdentity);
-        resolved = AttemptAck(response, cancelRequest, "CLOSED", 3, false, sessionIdentity);
-    } catch (...) { resolved = false; }
-else if (state == "MISSING" || state == "REQUESTED") resolved = cancelVersion(0, 1);
+if (state == "ACTIVE") {
+    // CLOSE is idempotent, but its ACK may be lost after the adapter commits.
+    // Query after every ambiguous result before deciding whether to retry.
+    std::string closeState = state;
+    for (unsigned retry = 0; retry < 3 && closeState == "ACTIVE"; ++retry) {
+        bool acknowledged = false;
+        try {
+            const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
+                    "close_attempt", adapterUid, ownerGeneration, identity, "", 0,
+                    std::chrono::milliseconds(500), cancelRequest, sessionIdentity);
+            acknowledged = AttemptAck(response, cancelRequest, "CLOSED", 3, false, sessionIdentity);
+        } catch (...) { acknowledged = false; }
+        if (acknowledged) {
+            resolved = true;
+            break;
+        }
+        closeState = readState();
+        resolved = (closeState == "CLOSED");
+        std::clog << "ct111_lifecycle_close_reconcile=state_" << closeState
+                  << " resolved=" << (resolved ? 1 : 0) << std::endl;
+    }
+    if (!resolved && closeState == "ACTIVE")
+        std::clog << "ct111_lifecycle_close_retry_exhausted=1" << std::endl;
+} else if (state == "MISSING" || state == "REQUESTED") resolved = cancelVersion(0, 1);
 else if (state == "REDEEMED") resolved = cancelVersion(1, 2);
 std::clog << "ct111_lifecycle_reconcile=state_" << state
           << " resolved=" << (resolved ? 1 : 0) << std::endl;
