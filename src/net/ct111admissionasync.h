@@ -10,6 +10,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -166,22 +167,33 @@ struct AdmissionJob
     }
 };
 
-struct AdmissionResult
-{
-    std::uint64_t sessionId = 0;
-    std::uint64_t generation = 0;
-    bool accepted = false;
-    unsigned playerDbId = 0;
-    std::string canonicalName;
-    std::string requestId;
-};
-
 // Separately serviced bounded control lane. Capacity is reserved before a
 // normal admission job is accepted, so every accepted attempt can enqueue its
 // cleanup without competing with a saturated admission queue.
 class CancellationLane
 {
 public:
+    class Reservation
+    {
+    public:
+        ~Reservation()
+        {
+            if (m_lane && m_held)
+                m_lane->Release();
+        }
+        Reservation(const Reservation &) = delete;
+        Reservation &operator=(const Reservation &) = delete;
+        bool Enqueue(std::function<bool()> work)
+        {
+            return m_lane && m_lane->Enqueue(m_held, std::move(work));
+        }
+    private:
+        friend class CancellationLane;
+        Reservation(CancellationLane *lane, bool held) : m_lane(lane), m_held(held) {}
+        CancellationLane *m_lane;
+        bool m_held;
+    };
+
     explicit CancellationLane(std::size_t capacity) : m_capacity(capacity)
     {
         if (capacity == 0)
@@ -202,6 +214,11 @@ public:
     }
 
     ~CancellationLane() { StopAndDrain(); }
+
+    std::shared_ptr<Reservation> AdoptReservation(bool held)
+    {
+        return std::shared_ptr<Reservation>(new Reservation(this, held));
+    }
 
     bool Reserve()
     {
@@ -236,19 +253,12 @@ public:
 
     void StopAndDrain()
     {
-        std::size_t abandoned = 0;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (!m_stopping) {
-                m_stopping = true;
-                abandoned = m_queue.size();
-                m_queue.clear();
-                m_reserved = abandoned > m_reserved ? 0 : m_reserved - abandoned;
-            }
+            m_stopping = true;
         }
-        if (abandoned != 0)
-            std::clog << "ct111_cancel_lane=queued_unresolved_on_shutdown count="
-                      << abandoned << "; next owner epoch must reconcile" << std::endl;
+        // Let the workers make one final attempt for every queued close. Any
+        // unresolved rows remain owner-fenced for next-epoch reconciliation.
         m_ready.notify_all();
         for (std::thread &worker : m_workers)
             if (worker.joinable()) worker.join();
@@ -310,6 +320,28 @@ private:
     bool m_stopping = false;
 };
 
+struct AdmissionResult
+{
+    std::uint64_t sessionId = 0;
+    std::uint64_t generation = 0;
+    bool accepted = false;
+    unsigned playerDbId = 0;
+    std::string canonicalName;
+    std::string requestId;
+    // Present only for an ACTIVE attempt whose identity must be closed if the
+    // event-loop publication decision loses its deadline/session race.
+    std::function<bool()> closeLifecycle;
+
+    bool ScheduleLifecycleClose()
+    {
+        if (!closeLifecycle)
+            return true;
+        auto close = std::move(closeLifecycle);
+        try { return close(); }
+        catch (...) { return false; }
+    }
+};
+
 // Fixed worker count and bounded waiting queue. Submit is non-blocking aside
 // from a short mutex hold; Work runs only on workers and Dispatch must hand the
 // result back to the owning event loop.
@@ -321,7 +353,7 @@ public:
     using Dispatch = std::function<void(AdmissionResult &&)>;
 
     WorkerPool(std::size_t workerCount, std::size_t queueCapacity, Work work, Dispatch dispatch)
-        : m_queueCapacity(queueCapacity), m_cancelLane(workerCount + queueCapacity),
+        : m_queueCapacity(queueCapacity), m_cancelLane(workerCount + queueCapacity + 1024),
           m_work(std::move(work)), m_dispatch(std::move(dispatch))
     {
         if (workerCount == 0 || queueCapacity == 0 || !m_work || !m_dispatch)
@@ -406,28 +438,30 @@ private:
             result.sessionId = job.sessionId;
             result.generation = job.generation;
             result.requestId = job.requestId;
+            auto reservation = m_cancelLane.AdoptReservation(job.cancelReserved);
+            job.cancelReserved = false;
             if (Clock::now() < job.deadline) {
                 try {
-                    auto enqueueCancel = [this, &job](std::function<bool()> work) {
-                        return m_cancelLane.Enqueue(job.cancelReserved, std::move(work));
+                    auto enqueueCancel = [reservation](std::function<bool()> work) {
+                        return reservation->Enqueue(std::move(work));
                     };
                     m_work(job, result, enqueueCancel);
                 } catch (...) {
                     result.accepted = false;
                     result.playerDbId = 0;
                     result.canonicalName.clear();
+                    if (result.closeLifecycle)
+                        result.ScheduleLifecycleClose();
                 }
-            }
-            if (job.cancelReserved) {
-                m_cancelLane.Release();
-                job.cancelReserved = false;
             }
             if (!IsStopping()) {
                 try {
                     m_dispatch(std::move(result));
                 } catch (...) {
-                    // A failed dispatcher is fail-closed; no session is created.
+                    result.ScheduleLifecycleClose();
                 }
+            } else {
+                result.ScheduleLifecycleClose();
             }
         }
     }

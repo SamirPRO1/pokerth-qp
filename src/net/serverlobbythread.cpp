@@ -425,7 +425,8 @@ return true;
 
 bool AttemptAck(const std::string &response, const std::string &requestId,
         const std::string &state, unsigned version, bool redeem,
-        const std::string &sessionIdentity = std::string())
+        const std::string &sessionIdentity = std::string(),
+        unsigned *playerDbId = nullptr, std::string *canonicalName = nullptr)
 {
 try {
 boost::property_tree::ptree tree;
@@ -441,6 +442,10 @@ if (fields != expected || fields.size() != tree.size() || tree.get<unsigned>("ve
         || tree.get<std::string>("state") != state || tree.get<unsigned>("state_version") != version) return false;
 if (redeem && (tree.get<bool>("publishable") || tree.get<unsigned>("player_id") == 0
         || tree.get<std::string>("username").empty())) return false;
+if (redeem) {
+    if (playerDbId) *playerDbId = tree.get<unsigned>("player_id");
+    if (canonicalName) *canonicalName = tree.get<std::string>("username");
+}
 if (!sessionIdentity.empty() && tree.get<std::string>("session_identity") != sessionIdentity) return false;
 return true;
 } catch (...) { return false; }
@@ -448,6 +453,7 @@ return true;
 
 void ExerciseAttemptV2(ct111admission::EpochLock *ownerLock, const std::string &socketPath,
         const std::string &audience, int adapterUid, ct111admission::AdmissionJob &job,
+        ct111admission::AdmissionResult &result, bool publishLifecycle,
         std::function<bool(std::function<bool()>)> enqueueCancel)
 {
 if (!ownerLock || !ownerLock->IsHeld() || adapterUid < 0) return;
@@ -465,38 +471,14 @@ try {
 const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience, operation,
         adapterUid, ownerGeneration, identity, ticket, expectedVersion, budget, requestId,
         expectedSessionIdentity);
-return AttemptAck(response, requestId, state, stateVersion, redeem, expectedSessionIdentity);
+return AttemptAck(response, requestId, state, stateVersion, redeem, expectedSessionIdentity,
+                redeem ? &result.playerDbId : nullptr,
+                redeem ? &result.canonicalName : nullptr);
 } catch (...) { return false; }
 };
 std::string cancelRequest;
-auto cancel = [ownerLock, socketPath, audience, adapterUid, ownerGeneration,
-               identity, sessionIdentity, cancelRequest]() mutable {
-try {
-    const std::uint64_t attachedGeneration = ownerLock->ClaimOwnerV2(
-            socketPath, audience, adapterUid, std::chrono::milliseconds(500));
-    if (attachedGeneration != ownerGeneration) {
-        std::clog << "ct111_cancel_lane=owner_generation_mismatch" << std::endl;
-        return false;
-    }
-} catch (const std::exception &error) {
-    const std::string message(error.what());
-    const char *reason = "other";
-    if (message == "owner claim connect failed") reason = "connect";
-    else if (message == "owner claim adapter peer rejected") reason = "peer";
-    else if (message == "owner claim response timeout"
-             || message == "owner claim response terminator timeout") reason = "response_timeout";
-    else if (message == "owner claim response truncated") reason = "response_truncated";
-    else if (message == "owner claim rejected") reason = "adapter_rejected";
-    else if (message == "owner claim send timeout" || message == "owner claim send failed")
-        reason = "send";
-    std::clog << "ct111_cancel_lane=owner_reattach_failed_" << reason << std::endl;
-    return false;
-} catch (...) {
-    std::clog << "ct111_cancel_lane=owner_reattach_failed_other" << std::endl;
-    return false;
-}
-std::string queryRequest;
-auto readState = [&]() -> std::string {
+auto readState = [ownerLock, socketPath, audience, adapterUid, ownerGeneration, identity, sessionIdentity]() -> std::string {
+    std::string queryRequest;
     try {
         const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
                 "query_attempt", adapterUid, ownerGeneration, identity, "", 0,
@@ -522,6 +504,33 @@ auto readState = [&]() -> std::string {
         return tree.get<std::string>("state");
     } catch (...) { return "UNRESOLVED"; }
 };
+
+auto cancel = [ownerLock, socketPath, audience, adapterUid, ownerGeneration,
+               identity, sessionIdentity, cancelRequest, readState]() mutable {
+try {
+    const std::uint64_t attachedGeneration = ownerLock->ClaimOwnerV2(
+            socketPath, audience, adapterUid, std::chrono::milliseconds(500));
+    if (attachedGeneration != ownerGeneration) {
+        std::clog << "ct111_cancel_lane=owner_generation_mismatch" << std::endl;
+        return false;
+    }
+} catch (const std::exception &error) {
+    const std::string message(error.what());
+    const char *reason = "other";
+    if (message == "owner claim connect failed") reason = "connect";
+    else if (message == "owner claim adapter peer rejected") reason = "peer";
+    else if (message == "owner claim response timeout"
+             || message == "owner claim response terminator timeout") reason = "response_timeout";
+    else if (message == "owner claim response truncated") reason = "response_truncated";
+    else if (message == "owner claim rejected") reason = "adapter_rejected";
+    else if (message == "owner claim send timeout" || message == "owner claim send failed")
+        reason = "send";
+    std::clog << "ct111_cancel_lane=owner_reattach_failed_" << reason << std::endl;
+    return false;
+} catch (...) {
+    std::clog << "ct111_cancel_lane=owner_reattach_failed_other" << std::endl;
+    return false;
+}
 auto cancelVersion = [&](unsigned expected, unsigned responseVersion) {
 try {
 const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience,
@@ -568,6 +577,7 @@ return false;
 };
 const auto registerBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
 bool redeemed = false;
+bool activated = false;
 if (registerBudget.count() > 0 && send("register_attempt", "", 0, registerBudget, "REQUESTED", 0, false, "")) {
 const auto redeemBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
 if (redeemBudget.count() > 0)
@@ -575,11 +585,21 @@ if (redeemBudget.count() > 0)
 if (redeemed) {
     const auto activateBudget = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - ct111admission::Clock::now());
     if (activateBudget.count() > 0)
-        (void)send("activate_attempt", "", 0, activateBudget, "ACTIVE", 2, false, sessionIdentity);
+        activated = send("activate_attempt", "", 0, activateBudget, "ACTIVE", 2, false, sessionIdentity);
+    if (!activated)
+        activated = (readState() == "ACTIVE"); // resolve a lost ACTIVATE ACK by exact identity
 }
 }
-// Reserved before the lobby accepted this job; compensation never competes with
-// normal admission traffic. If this enqueue fails, the worker records the gap.
+if (activated && publishLifecycle && ct111admission::Clock::now() < job.deadline
+        && result.playerDbId != 0 && !result.canonicalName.empty()) {
+    result.accepted = true;
+    result.closeLifecycle = [enqueueCancel, close = std::move(cancel)]() mutable {
+        return enqueueCancel && enqueueCancel(std::move(close));
+    };
+    std::clog << "ct111_lifecycle_activation_confirmed_for_event_loop=1" << std::endl;
+    return;
+}
+// Every non-published attempt is compensated through the reserved control lane.
 if (!enqueueCancel || !enqueueCancel(std::move(cancel)))
     std::clog << "ct111_cancel_lane=enqueue_failed epoch=" << ownerLock->EpochHex()
               << " owner_generation=" << ownerGeneration << " attempt_generation="
@@ -890,8 +910,17 @@ void
 ServerLobbyThread::CloseSession(boost::shared_ptr<SessionData> session)
 {
 #ifdef POKERTH_ENABLE_CT111_ADMISSION
-	if (session)
-		CancelPendingAdmission(session->GetId());
+if (session) {
+        CancelPendingAdmission(session->GetId());
+        auto active = m_activeTicketAdmissions.find(session->GetId());
+        if (active != m_activeTicketAdmissions.end()) {
+            auto scheduleClose = std::move(active->second.scheduleClose);
+            m_activeTicketAdmissions.erase(active);
+            if (scheduleClose && !scheduleClose())
+                LOG_ERROR("Could not queue exact close for ticket-backed session #" << session->GetId()
+                          << "; durable attempt remains for owner-epoch recovery.");
+        }
+    }
 #endif
 	if (session && session->GetState() != SessionData::Closed) { // Make this call reentrant.
 		try {
@@ -1441,6 +1470,8 @@ ServerLobbyThread::StartAdmissionWorkers()
 	const std::string audience = m_serverConfig.readConfigString("ServerAdmissionAudience");
 	const bool ownerClaimV2 = m_serverConfig.readConfigInt("ServerAdmissionOwnerClaimV2") != 0;
 	const bool attemptLifecycleV2 = m_serverConfig.readConfigInt("ServerAdmissionAttemptLifecycleV2") != 0;
+	const bool publishLifecycleV2 = attemptLifecycleV2
+		&& m_serverConfig.readConfigInt("ServerAdmissionPublishLifecycleV2") != 0;
 	const int adapterUid = ownerClaimV2
 			? m_serverConfig.readConfigInt("ServerAdmissionAdapterUid") : -1;
 	ct111admission::EpochLock *ownerLock = m_admissionOwnerLock;
@@ -1448,11 +1479,10 @@ ServerLobbyThread::StartAdmissionWorkers()
 	boost::shared_ptr<boost::asio::io_context> ioService = m_ioService;
 	m_admissionWorkers.reset(new ct111admission::WorkerPool(
 			2, 16,
-			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result, std::function<bool(std::function<bool()>)> enqueueCancel) {
+			[socketPath, audience, ownerClaimV2, attemptLifecycleV2, publishLifecycleV2, adapterUid, ownerLock](ct111admission::AdmissionJob &job, ct111admission::AdmissionResult &result, std::function<bool(std::function<bool()>)> enqueueCancel) {
 				if (attemptLifecycleV2) {
-					ExerciseAttemptV2(ownerLock, socketPath, audience, adapterUid, job, std::move(enqueueCancel));
-					result.accepted = false;
-					return;
+					ExerciseAttemptV2(ownerLock, socketPath, audience, adapterUid, job, result, publishLifecycleV2, std::move(enqueueCancel));
+										return;
 				}
 				bool ownerReady = !ownerClaimV2;
 				if (ownerClaimV2 && ownerLock && ownerLock->IsHeld()) {
@@ -1477,30 +1507,44 @@ ServerLobbyThread::StartAdmissionWorkers()
 				}
 			},
 			[weakSelf, ioService](ct111admission::AdmissionResult &&result) {
-				if (!ioService || ioService->stopped())
-					return;
-				boost::asio::post(*ioService, [weakSelf, result = std::move(result)]() mutable {
-					boost::shared_ptr<ServerLobbyThread> self = weakSelf.lock();
-					if (self)
-						self->HandleAdmissionResult(std::move(result));
-				});
-			}));
+    if (!ioService || ioService->stopped()) {
+        result.ScheduleLifecycleClose();
+        return;
+    }
+    auto owned = std::make_shared<ct111admission::AdmissionResult>(std::move(result));
+    try {
+        boost::asio::post(*ioService, [weakSelf, owned]() mutable {
+            boost::shared_ptr<ServerLobbyThread> self = weakSelf.lock();
+            if (self)
+                self->HandleAdmissionResult(std::move(*owned));
+            else
+                owned->ScheduleLifecycleClose();
+        });
+    } catch (...) {
+        owned->ScheduleLifecycleClose();
+    }
+}));
 }
 
 void
 ServerLobbyThread::StopAdmissionWorkers()
 {
-	for (auto &entry : m_pendingTicketAdmissions) {
-		m_admissionCompletionGate.Invalidate(entry.first, entry.second.generation);
-		m_admissionCompletionGate.Forget(entry.first, entry.second.generation);
-		if (entry.second.timer)
-			entry.second.timer->cancel();
-	}
-	m_pendingTicketAdmissions.clear();
-	if (m_admissionWorkers) {
-		m_admissionWorkers->Stop();
-		m_admissionWorkers.reset();
-	}
+    for (auto &entry : m_activeTicketAdmissions) {
+        if (entry.second.scheduleClose && !entry.second.scheduleClose())
+            LOG_ERROR("Could not queue exact close during ticket-session shutdown; owner epoch will reconcile.");
+    }
+    m_activeTicketAdmissions.clear();
+    for (auto &entry : m_pendingTicketAdmissions) {
+        m_admissionCompletionGate.Invalidate(entry.first, entry.second.generation);
+        m_admissionCompletionGate.Forget(entry.first, entry.second.generation);
+        if (entry.second.timer)
+            entry.second.timer->cancel();
+    }
+    m_pendingTicketAdmissions.clear();
+    if (m_admissionWorkers) {
+        m_admissionWorkers->Stop();
+        m_admissionWorkers.reset();
+    }
 }
 
 bool
@@ -1542,38 +1586,61 @@ ServerLobbyThread::HandleAdmissionTimeout(std::uint64_t sessionId, std::uint64_t
 void
 ServerLobbyThread::HandleAdmissionResult(ct111admission::AdmissionResult &&result)
 {
-	auto found = m_pendingTicketAdmissions.find(result.sessionId);
-	if (found == m_pendingTicketAdmissions.end() || found->second.generation != result.generation)
-		return;
-	if (!m_admissionCompletionGate.Complete(result.sessionId, result.generation,
-			ct111admission::Clock::now())) {
-		boost::shared_ptr<SessionData> expired = found->second.session.lock();
-		CancelPendingAdmission(result.sessionId);
-		if (expired && expired->GetState() != SessionData::Closed)
-			SessionError(expired, ERR_NET_INVALID_PASSWORD);
-		return;
-	}
-	boost::shared_ptr<SessionData> session = found->second.session.lock();
-	boost::shared_ptr<SessionData> current = m_sessionManager.GetSessionById(result.sessionId);
-	if (!session || !current || session != current || session->GetState() != SessionData::Init) {
-		CancelPendingAdmission(result.sessionId);
-		return;
-	}
-	if (found->second.timer)
-		found->second.timer->cancel();
-	InitMessage initMessage = found->second.initMessage;
-	m_pendingTicketAdmissions.erase(found);
-	m_admissionCompletionGate.Forget(result.sessionId, result.generation);
-	if (!result.accepted || result.playerDbId == 0 || result.canonicalName.empty()) {
-		LOG_MSG("Ticket admission rejected for session #" << result.sessionId << ".");
-		SessionError(session, ERR_NET_INVALID_PASSWORD);
-		return;
-	}
-	ResolvedAdmission resolved;
-	resolved.accepted = true;
-	resolved.playerDbId = result.playerDbId;
-	resolved.canonicalName = std::move(result.canonicalName);
-	HandleNetPacketInitInternal(session, initMessage, &resolved);
+    auto found = m_pendingTicketAdmissions.find(result.sessionId);
+    if (found == m_pendingTicketAdmissions.end() || found->second.generation != result.generation) {
+        if (result.closeLifecycle && !result.ScheduleLifecycleClose())
+            LOG_ERROR("Stale ticket completion could not queue exact close; owner epoch will reconcile.");
+        return;
+    }
+    if (!m_admissionCompletionGate.Complete(result.sessionId, result.generation,
+            ct111admission::Clock::now())) {
+        boost::shared_ptr<SessionData> expired = found->second.session.lock();
+        CancelPendingAdmission(result.sessionId);
+        if (result.closeLifecycle && !result.ScheduleLifecycleClose())
+            LOG_ERROR("Expired ticket completion could not queue exact close; owner epoch will reconcile.");
+        if (expired && expired->GetState() != SessionData::Closed)
+            SessionError(expired, ERR_NET_INVALID_PASSWORD);
+        return;
+    }
+    boost::shared_ptr<SessionData> session = found->second.session.lock();
+    boost::shared_ptr<SessionData> current = m_sessionManager.GetSessionById(result.sessionId);
+    if (!session || !current || session != current || session->GetState() != SessionData::Init) {
+        CancelPendingAdmission(result.sessionId);
+        if (result.closeLifecycle && !result.ScheduleLifecycleClose())
+            LOG_ERROR("Ticket completion lost its session before publication; exact close queued.");
+        return;
+    }
+    if (found->second.timer)
+        found->second.timer->cancel();
+    InitMessage initMessage = found->second.initMessage;
+    m_pendingTicketAdmissions.erase(found);
+    m_admissionCompletionGate.Forget(result.sessionId, result.generation);
+    if (!result.accepted || result.playerDbId == 0 || result.canonicalName.empty()) {
+        if (result.closeLifecycle && !result.ScheduleLifecycleClose())
+            LOG_ERROR("Rejected ticket completion could not queue exact close; owner epoch will reconcile.");
+        LOG_MSG("Ticket admission rejected for session #" << result.sessionId << ".");
+        SessionError(session, ERR_NET_INVALID_PASSWORD);
+        return;
+    }
+    ResolvedAdmission resolved;
+    resolved.accepted = true;
+    resolved.playerDbId = result.playerDbId;
+    resolved.canonicalName = std::move(result.canonicalName);
+    if (result.closeLifecycle) {
+        ActiveTicketAdmission active;
+        active.generation = result.generation;
+        active.session = session;
+        active.scheduleClose = std::move(result.closeLifecycle);
+        if (m_activeTicketAdmissions.find(result.sessionId) != m_activeTicketAdmissions.end()) {
+            if (active.scheduleClose) active.scheduleClose();
+            SessionError(session, ERR_NET_INVALID_PASSWORD);
+            return;
+        }
+        m_activeTicketAdmissions.emplace(result.sessionId, std::move(active));
+    }
+    // CompletionGate::Complete before deadline plus exact session pointer/state
+    // check is the event-loop publication linearization point.
+    HandleNetPacketInitInternal(session, initMessage, &resolved);
 }
 #endif
 

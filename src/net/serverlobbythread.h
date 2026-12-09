@@ -335,6 +335,11 @@ private:
 		InitMessage initMessage;
 		boost::shared_ptr<boost::asio::steady_timer> timer;
 	};
+	struct ActiveTicketAdmission {
+		std::uint64_t generation = 0;
+		boost::weak_ptr<SessionData> session;
+		std::function<bool()> scheduleClose;
+	};
 	void StartAdmissionWorkers();
 	void StopAdmissionWorkers();
 	void HandleAdmissionResult(ct111admission::AdmissionResult &&result);
@@ -346,6 +351,7 @@ private:
 	std::unique_ptr<ct111admission::WorkerPool> m_admissionWorkers;
 	ct111admission::EpochLock *m_admissionOwnerLock = nullptr;
 	std::map<std::uint64_t, PendingTicketAdmission> m_pendingTicketAdmissions;
+	std::map<std::uint64_t, ActiveTicketAdmission> m_activeTicketAdmissions;
 #endif
 
 	boost::shared_ptr<boost::asio::io_context> m_ioService;
