@@ -108,14 +108,20 @@ jobs:
           if begin in data or end in data:
               raise SystemExit("deployment pin markers already exist")
           pattern = re.compile(
-              r'^(\s*\{\s*"pthsrv\.pokerth\.net"\s*,\s*"[A-Za-z0-9+/=]+"\s*\},?)\s*$',
+              r'^([ \t]*\{[ \t]*"pthsrv\.pokerth\.net"[ \t]*,[ \t]*"[A-Za-z0-9+/=]+"[ \t]*\},?)[ \t]*$',
               re.MULTILINE,
           )
           match = pattern.search(data)
           if not match:
               raise SystemExit("expected built-in official pin entry not found")
-          block = f'{begin}\n        {{ "{host}", "{pin}" }},\n        {end}'
-          source.write_text(data[:match.end()] + "\n        " + block + data[match.end():])
+          official_entry = match.group(1).strip().rstrip(",")
+          block = (
+              f"        {official_entry},\n"
+              f"        {begin}\n"
+              f'        {{ "{host}", "{pin}" }},\n'
+              f"        {end}"
+          )
+          source.write_text(data[:match.start()] + block + data[match.end():])
           print("deployment_pin_injected=1 host=" + host + " pin_bytes=32")
           PYCODE
 
