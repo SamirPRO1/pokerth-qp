@@ -34,7 +34,7 @@ on:
           - none
         default: test-signing
       test-server-host:
-        description: "Optional exact test server address for deployment-specific SPKI pinning"
+        description: "Exact host entered in the client; use 127.0.0.1 for the existing SSH tunnel"
         type: string
         required: false
         default: ""
@@ -73,6 +73,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Regression-test MinGW runtime selection
+        run: bash docker/windows/tests/test_mingw_runtime_staging.sh
 
       # Two Qt kits with the full module set plus the vcpkg build trees do not
       # fit next to the runner's preinstalled toolchains.
@@ -417,6 +420,7 @@ jobs:
           INSTALLER="${{ steps.nsis.outputs.installer }}"
           mkdir -p windows-artifact
           cp "$INSTALLER" windows-artifact/
+          cp build/deploy/MINGW-RUNTIME-PROVENANCE.txt windows-artifact/
           (cd windows-artifact && sha256sum "$(basename "$INSTALLER")" > SHA256SUMS)
           {
             echo "source_commit=$GITHUB_SHA"
@@ -429,6 +433,7 @@ jobs:
             echo "workflow_run_id=$GITHUB_RUN_ID"
             echo "qt_version=$QT_VERSION"
             echo "target=x86_64-windows-mingw; pokerth_client.exe+pokerth_qml-client.exe; combined-NSIS-installer"
+            echo "mingw_runtime_manifest=windows-artifact/MINGW-RUNTIME-PROVENANCE.txt"
             echo "signing_policy=${{ inputs.signing-policy || 'none' }}"
             if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
               echo "signing=SignPath"
@@ -464,6 +469,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload same-run Windows startup smoke payload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-startup-smoke-${{ github.run_id }}
+          path: windows-artifact/*
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload CMake logs on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -475,3 +488,110 @@ jobs:
             build/CMakeCache.txt
           if-no-files-found: ignore
           retention-days: 7
+
+  windows-startup-smoke:
+    needs: build-windows
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    env:
+      EXPECTED_SOURCE_COMMIT: ${{ github.sha }}
+      EXPECTED_TEST_SERVER_HOST: ${{ inputs.test-server-host || 'none' }}
+      EXPECTED_TEST_SERVER_SPKI_PIN: ${{ inputs.test-server-spki-pin || 'none' }}
+    steps:
+      - name: Download same-run installer payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-startup-smoke-${{ github.run_id }}
+          path: ${{ runner.temp }}/pokerth-payload
+
+      - name: Install, verify runtime and smoke both GUI clients
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $payload = Join-Path $env:RUNNER_TEMP 'pokerth-payload'
+          $installer = Get-ChildItem $payload -Filter '*-Setup.exe' -File | Select-Object -First 1
+          if (-not $installer) { throw 'Same-run payload has no combined installer' }
+          $sumLine = Get-Content (Join-Path $payload 'SHA256SUMS') | Where-Object { $_.Trim() } | Select-Object -First 1
+          $sum = $sumLine -split '\s+'
+          $installerHash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($installerHash -ne $sum[0].ToLowerInvariant()) { throw 'Installer checksum does not match SHA256SUMS' }
+
+          $provenance = @{}
+          Get-Content (Join-Path $payload 'BUILD-PROVENANCE.txt') | ForEach-Object {
+            $parts = $_ -split '=', 2
+            if ($parts.Count -eq 2) { $provenance[$parts[0]] = $parts[1] }
+          }
+          if ($provenance.source_commit -ne $env:EXPECTED_SOURCE_COMMIT) { throw 'Installer provenance does not match this workflow commit' }
+          if ($provenance.test_server_host -ne $env:EXPECTED_TEST_SERVER_HOST -or $provenance.test_server_spki_pin -ne $env:EXPECTED_TEST_SERVER_SPKI_PIN) { throw 'Deployment host/pin provenance does not match workflow inputs' }
+          if ($provenance.signing -ne 'unsigned' -and $provenance.signing -ne 'SignPath') { throw 'Unknown installer signing provenance' }
+          $runtimeManifest = Join-Path $payload 'MINGW-RUNTIME-PROVENANCE.txt'
+          if (!(Test-Path $runtimeManifest)) { throw 'MinGW runtime provenance missing from installer payload' }
+          $runtime = @{}
+          Get-Content $runtimeManifest | ForEach-Object {
+            $parts = $_ -split '=', 2
+            if ($parts.Count -eq 2) { $runtime[$parts[0]] = $parts[1] }
+          }
+          if ($runtime.thread_model -ne 'posix') { throw 'Selected MinGW runtime is not POSIX-threaded' }
+          Write-Host "source=$($provenance.source_commit) signing=$($provenance.signing) installer=$($installer.Name) sha256=$installerHash"
+          Write-Host "mingw_compiler=$($runtime.compiler_realpath) version=$($runtime.compiler_version) thread_model=$($runtime.thread_model)"
+
+          $installRoot = Join-Path $env:RUNNER_TEMP 'pokerth-smoke-install'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$installRoot") -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Silent installer failed with exit $($install.ExitCode)" }
+          foreach ($relative in @('pokerth_qml-client.exe','pokerth_client.exe','libstdc++-6.dll','libgcc_s_seh-1.dll','libwinpthread-1.dll','Qt6Core.dll','plugins\platforms\qwindows.dll','MINGW-RUNTIME-PROVENANCE.txt')) {
+            if (!(Test-Path (Join-Path $installRoot $relative))) { throw "Installed file missing: $relative" }
+          }
+          $installedRuntime = @{}
+          Get-Content (Join-Path $installRoot 'MINGW-RUNTIME-PROVENANCE.txt') | ForEach-Object {
+            $parts = $_ -split '=', 2
+            if ($parts.Count -eq 2) { $installedRuntime[$parts[0]] = $parts[1] }
+          }
+          foreach ($dll in @('libstdc++-6.dll','libgcc_s_seh-1.dll','libwinpthread-1.dll')) {
+            $expected = $installedRuntime["${dll}_sha256"]
+            $actual = (Get-FileHash (Join-Path $installRoot $dll) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (!$expected -or $actual -ne $expected) { throw "Installed runtime hash mismatch: $dll" }
+            Write-Host "installed_runtime=$dll sha256=$actual matches_selected_compiler=true"
+          }
+
+          function Invoke-ClientSmoke([string]$name) {
+            $info = [System.Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = Join-Path $installRoot $name
+            $info.WorkingDirectory = $installRoot
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $info.EnvironmentVariables['QT_DEBUG_PLUGINS'] = '1'
+            $info.EnvironmentVariables['QML_IMPORT_TRACE'] = '1'
+            $process = [System.Diagnostics.Process]::new()
+            $process.StartInfo = $info
+            if (-not $process.Start()) { throw "Failed to launch $name" }
+            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+            $alive = -not $process.WaitForExit(15000)
+            $process.Refresh()
+            $handle = $process.MainWindowHandle.ToInt64()
+            $title = $process.MainWindowTitle
+            $exitCode = ''
+            if (!$alive) { $exitCode = ('0x{0:X8}' -f ($process.ExitCode -band 0xFFFFFFFF)) }
+            if ($alive) { $null = $process.Kill(); $process.WaitForExit() }
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+            $logs = ($stdout + "`n" + $stderr) -split "`r?`n" | Where-Object { $_ -match '(?i)plugin|qml|error|failed|loaded' } | Select-Object -First 30
+            if ($logs) { $logs | ForEach-Object { Write-Host "[$name] $_" } }
+            if (!$alive -or $handle -eq 0) { throw "Startup smoke failed for ${name}: alive=$alive exit=$exitCode hwnd=$handle title=$title" }
+            Write-Host "startup_smoke=$name result=window-open-for-15s hwnd=$handle title=$title; terminated_by_test=true"
+          }
+          $smokeStart = Get-Date
+          Invoke-ClientSmoke 'pokerth_qml-client.exe'
+          Invoke-ClientSmoke 'pokerth_client.exe'
+          Start-Sleep -Seconds 2
+          $crashes = Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=$smokeStart } -ErrorAction SilentlyContinue |
+            Where-Object { $_.LevelDisplayName -eq 'Error' -and $_.Message -match '(?i)pokerth_qml-client|pokerth_client' }
+          if ($crashes) {
+            $crashes | ForEach-Object { Write-Host "application_error_event=$($_.Id) provider=$($_.ProviderName) time=$($_.TimeCreated.ToUniversalTime().ToString('o'))" }
+            throw 'A Windows Application Error event named one of the PokerTH clients during startup smoke'
+          }
+          Write-Host 'windows_startup_smoke=passed both_clients_windowed_no_application_error_events'

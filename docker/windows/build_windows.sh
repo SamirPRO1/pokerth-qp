@@ -16,6 +16,8 @@ export CMAKE_TOOLCHAIN_FILE=${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake
 export VCPKG_TARGET_TRIPLET=x64-mingw-static
 # Set MinGW path
 export MINGW_DIR=/usr/x86_64-w64-mingw32
+# Keep the compiler used here identical to the one used to resolve shipped runtime DLLs.
+MINGW_CXX_COMPILER=${MINGW_CXX_COMPILER:-x86_64-w64-mingw32-g++}
 
 # Add qt-cmake to PATH
 export PATH=${QT_HOST_PATH}/bin:${PATH}
@@ -52,7 +54,7 @@ qt-cmake -S . -B $BUILD_DIR \
     -DCMAKE_CXX_STANDARD=17 \
     -DCMAKE_CXX_FLAGS="-fpermissive -Wno-error" \
     -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
-    -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ \
+    "-DCMAKE_CXX_COMPILER=${MINGW_CXX_COMPILER}" \
     -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
     -DCMAKE_SYSTEM_NAME=Windows \
     -DCMAKE_FIND_ROOT_PATH=${VCPKG_ROOT}/installed/${VCPKG_TARGET_TRIPLET} \
@@ -124,37 +126,11 @@ cp -r ${QT_WINDOWS_DIR}/plugins/iconengines/*.dll $DEPLOY_DIR/plugins/iconengine
 cp -r ${QT_WINDOWS_DIR}/plugins/networkinformation/*.dll $DEPLOY_DIR/plugins/networkinformation/ 2>/dev/null || true
 
 
-echo "Copying MinGW runtime DLLs from vcpkg..."
-# vcpkg installiert MinGW-Runtime-DLLs im bin-Verzeichnis
+echo "Copying vcpkg DLL dependencies..."
 VCPKG_BIN_DIR=${VCPKG_ROOT}/installed/${VCPKG_TARGET_TRIPLET}/bin
-
-# Kopiere MinGW Runtime DLLs
 if [ -d "$VCPKG_BIN_DIR" ]; then
-    echo "  Copying from vcpkg: $VCPKG_BIN_DIR"
-    cp ${VCPKG_BIN_DIR}/*.dll $DEPLOY_DIR/ 2>/dev/null || true
+    cp "${VCPKG_BIN_DIR}"/*.dll "$DEPLOY_DIR"/ 2>/dev/null || true
 fi
-
-# Fallback: look for the DLLs in the system MinGW
-if [ ! -f "$DEPLOY_DIR/libgcc_s_seh-1.dll" ]; then
-    echo "  Searching for MinGW runtime DLLs in system paths..."
-    find /usr/lib/gcc/x86_64-w64-mingw32 -name "libgcc_s_seh-1.dll" -exec cp {} $DEPLOY_DIR/ \; 2>/dev/null || true
-    find /usr/lib/gcc/x86_64-w64-mingw32 -name "libstdc++-6.dll" -exec cp {} $DEPLOY_DIR/ \; 2>/dev/null || true
-    find /usr/x86_64-w64-mingw32 -name "libwinpthread-1.dll" -exec cp {} $DEPLOY_DIR/ \; 2>/dev/null || true
-    
-    # Alternative Pfade
-    find /usr/lib/gcc-cross -name "libgcc_s_seh-1.dll" -exec cp {} $DEPLOY_DIR/ \; 2>/dev/null || true
-    find /usr/lib/gcc-cross -name "libstdc++-6.dll" -exec cp {} $DEPLOY_DIR/ \; 2>/dev/null || true
-fi
-
-# Check whether all DLLs were found
-echo "  Verifying MinGW runtime DLLs..."
-for dll in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll; do
-    if [ -f "$DEPLOY_DIR/$dll" ]; then
-        echo "    ✓ $dll"
-    else
-        echo "    ✗ $dll (MISSING!)"
-    fi
-done
 
 # Copy data directory
 echo "Copying data directory..."
@@ -229,6 +205,10 @@ if [ -d "$VCPKG_BIN_DIR" ]; then
     cp ${VCPKG_BIN_DIR}/libpng*.dll $DEPLOY_DIR/ 2>/dev/null || true
     cp ${VCPKG_BIN_DIR}/libjpeg*.dll $DEPLOY_DIR/ 2>/dev/null || true
 fi
+
+# These names may have been copied from vcpkg or another fallback above. Replace
+# them last with the runtime selected by the exact POSIX compiler used to build.
+"$(dirname "${BASH_SOURCE[0]}")/stage_mingw_runtime.sh" "$DEPLOY_DIR" "$MINGW_CXX_COMPILER" || exit 1
 
 echo ""
 echo "======================================"
