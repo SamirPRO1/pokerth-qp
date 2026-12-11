@@ -17,6 +17,12 @@ name: Build Windows Installer (combined QML + Widget)
 # installer itself. SignPath fetches each round's input as a GitHub artifact,
 # signs it and the action downloads the result again.
 on:
+  # One branch-scoped owner-test build. This does not run for other branches.
+  push:
+    branches:
+      - codex/ct111-stale-session-races-20261211
+    paths:
+      - .github/workflows/windows.yml
   workflow_dispatch:
     inputs:
       signing-policy:
@@ -42,6 +48,7 @@ jobs:
     env:
       # Matches the ARG in Dockerfile.windows-combined.
       QT_VERSION: "6.9.3"
+      VCPKG_COMMIT: dc0f219e397cea305777b0f86782fbcdb7ac8850
       # build_windows.sh passes ${TARGET} unquoted to `cmake --build --target`,
       # so both GUI clients come out of one configure. The string contains
       # "qml", which is what makes the script collect the superset (all Qt6
@@ -55,7 +62,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       # Two Qt kits with the full module set plus the vcpkg build trees do not
       # fit next to the runner's preinstalled toolchains.
@@ -106,18 +113,22 @@ jobs:
       # Keyed per run and restored from the newest matching prefix, so a run
       # that fails in the compile step still hands its vcpkg tree to the next.
       - name: Restore vcpkg
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/pokerth-windows/vcpkg
-          key: windows-vcpkg-${{ github.run_id }}
+          key: windows-vcpkg-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}
           restore-keys: |
-            windows-vcpkg-
+            windows-vcpkg-${{ env.VCPKG_COMMIT }}-
 
       - name: Build vcpkg dependencies
         run: |
           set -euo pipefail
+          if [ ! -d "$ROOT/vcpkg/.git" ]; then
+            git clone --filter=blob:none --no-checkout https://github.com/Microsoft/vcpkg.git "$ROOT/vcpkg"
+          fi
+          git -C "$ROOT/vcpkg" fetch --depth=1 origin "$VCPKG_COMMIT"
+          git -C "$ROOT/vcpkg" checkout --detach "$VCPKG_COMMIT"
           if [ ! -x "$ROOT/vcpkg/vcpkg" ]; then
-            git clone https://github.com/Microsoft/vcpkg.git "$ROOT/vcpkg"
             "$ROOT/vcpkg/bootstrap-vcpkg.sh"
           fi
           "$ROOT/vcpkg/vcpkg" install --triplet=x64-mingw-static \
@@ -153,10 +164,10 @@ jobs:
       # a failure further down must not cost the hour it took to get here.
       - name: Save vcpkg
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/pokerth-windows/vcpkg
-          key: windows-vcpkg-${{ github.run_id }}
+          key: windows-vcpkg-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}
 
       # Same module list as the Dockerfile, deliberately: build_windows.sh ships
       # every Qt6*.dll and the whole qml/ tree of the Windows kit, so trimming
@@ -165,8 +176,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$ROOT/venv"
-          "$ROOT/venv/bin/pip" install --upgrade pip
-          "$ROOT/venv/bin/pip" install aqtinstall
+          "$ROOT/venv/bin/pip" install "aqtinstall==3.3.0"
+          "$ROOT/venv/bin/python" -c 'import importlib.metadata as m; assert m.version("aqtinstall") == "3.3.0"'
 
           QT_MODULES="qt3d qt5compat qtcharts qtconnectivity qtdatavis3d
                       qtgraphs qtgrpc qthttpserver qtimageformats qtlocation
@@ -221,7 +232,7 @@ jobs:
       - name: Decide on code signing
         id: signing
         env:
-          POLICY: ${{ inputs.signing-policy }}
+          POLICY: ${{ inputs.signing-policy || 'none' }}
           HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
         run: |
           set -euo pipefail
@@ -255,7 +266,7 @@ jobs:
       - name: Upload unsigned executables for signing
         id: upload-unsigned-exes
         if: steps.signing.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-executables
           path: |
@@ -268,7 +279,7 @@ jobs:
       # wait.
       - name: Sign executables (SignPath)
         if: steps.signing.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -307,7 +318,7 @@ jobs:
       - name: Upload unsigned installer for signing
         id: upload-unsigned-installer
         if: steps.signing.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-installer
           path: ${{ steps.nsis.outputs.installer }}
@@ -316,7 +327,7 @@ jobs:
 
       - name: Sign installer (SignPath)
         if: steps.signing.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -356,7 +367,7 @@ jobs:
             echo "workflow_run_id=$GITHUB_RUN_ID"
             echo "qt_version=$QT_VERSION"
             echo "target=x86_64-windows-mingw; pokerth_client.exe+pokerth_qml-client.exe; combined-NSIS-installer"
-            echo "signing_policy=${{ inputs.signing-policy }}"
+            echo "signing_policy=${{ inputs.signing-policy || 'none' }}"
             if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
               echo "signing=SignPath"
             else
@@ -384,7 +395,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: PokerTH-windows-combined-${{ github.sha }}
           path: windows-artifact/*
@@ -393,7 +404,7 @@ jobs:
 
       - name: Upload CMake logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-cmake-logs
           path: |
