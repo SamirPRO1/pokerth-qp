@@ -33,6 +33,16 @@ on:
           - release-signing
           - none
         default: test-signing
+      test-server-host:
+        description: "Optional exact test server address for deployment-specific SPKI pinning"
+        type: string
+        required: false
+        default: ""
+      test-server-spki-pin:
+        description: "Optional base64 SHA-256 DER SPKI pin; do not enter credentials or private keys"
+        type: string
+        required: false
+        default: ""
 
 jobs:
   build-windows:
@@ -66,6 +76,49 @@ jobs:
 
       # Two Qt kits with the full module set plus the vcpkg build trees do not
       # fit next to the runner's preinstalled toolchains.
+      - name: Add optional test deployment SPKI pin
+        if: inputs.test-server-host != '' || inputs.test-server-spki-pin != ''
+        env:
+          TEST_SERVER_HOST: ${{ inputs.test-server-host }}
+          TEST_SERVER_SPKI_PIN: ${{ inputs.test-server-spki-pin }}
+        run: |
+          python3 - <<'PYCODE'
+          import base64
+          import os
+          import re
+          from pathlib import Path
+
+          host = os.environ.get("TEST_SERVER_HOST", "").strip()
+          pin = os.environ.get("TEST_SERVER_SPKI_PIN", "").strip()
+          if not host and not pin:
+              print("deployment_pin_injected=0")
+              raise SystemExit(0)
+          if not host or not pin or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit("both a valid host and SPKI pin are required")
+          try:
+              digest = base64.b64decode(pin, validate=True)
+          except ValueError as exc:
+              raise SystemExit("SPKI pin must be base64") from exc
+          if len(digest) != 32:
+              raise SystemExit("SPKI pin must decode to 32 bytes")
+          pin = base64.b64encode(digest).decode("ascii")
+          source = Path("src/net/tlspinning.cpp")
+          data = source.read_text()
+          begin, end = "// PROJECT DEPLOYMENT PIN BEGIN", "// PROJECT DEPLOYMENT PIN END"
+          if begin in data or end in data:
+              raise SystemExit("deployment pin markers already exist")
+          pattern = re.compile(
+              r'^(\s*\{\s*"pthsrv\.pokerth\.net"\s*,\s*"[A-Za-z0-9+/=]+"\s*\},?)\s*$',
+              re.MULTILINE,
+          )
+          match = pattern.search(data)
+          if not match:
+              raise SystemExit("expected built-in official pin entry not found")
+          block = f'{begin}\n        {{ "{host}", "{pin}" }},\n        {end}'
+          source.write_text(data[:match.end()] + "\n        " + block + data[match.end():])
+          print("deployment_pin_injected=1 host=" + host + " pin_bytes=32")
+          PYCODE
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
@@ -362,6 +415,9 @@ jobs:
           {
             echo "source_commit=$GITHUB_SHA"
             echo "source_tree=$(git rev-parse "$GITHUB_SHA^{tree}")"
+            echo "build_source_file_diff_sha256=$(git diff -- src/net/tlspinning.cpp | sha256sum | cut -d" " -f1)"
+            echo "test_server_host=${{ inputs.test-server-host || 'none' }}"
+            echo "test_server_spki_pin=${{ inputs.test-server-spki-pin || 'none' }}"
             echo "workflow_blob=$(git rev-parse "$GITHUB_SHA:.github/workflows/windows.yml")"
             echo "workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "workflow_run_id=$GITHUB_RUN_ID"
