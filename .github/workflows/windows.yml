@@ -340,6 +340,32 @@ jobs:
           test -f "$SIGNED"
           cp -f "$SIGNED" "$INSTALLER"
 
+      - name: Create checksum and build provenance
+        id: provenance
+        run: |
+          set -euo pipefail
+          INSTALLER="${{ steps.nsis.outputs.installer }}"
+          mkdir -p windows-artifact
+          cp "$INSTALLER" windows-artifact/
+          (cd windows-artifact && sha256sum "$(basename "$INSTALLER")" > SHA256SUMS)
+          {
+            echo "source_commit=$GITHUB_SHA"
+            echo "source_tree=$(git rev-parse "$GITHUB_SHA^{tree}")"
+            echo "workflow_blob=$(git rev-parse "$GITHUB_SHA:.github/workflows/windows.yml")"
+            echo "workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "workflow_run_id=$GITHUB_RUN_ID"
+            echo "qt_version=$QT_VERSION"
+            echo "target=x86_64-windows-mingw; pokerth_client.exe+pokerth_qml-client.exe; combined-NSIS-installer"
+            echo "signing_policy=${{ inputs.signing-policy }}"
+            if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
+              echo "signing=SignPath"
+            else
+              echo "signing=unsigned"
+            fi
+          } > windows-artifact/BUILD-PROVENANCE.txt
+          cat windows-artifact/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          echo "provenance=windows-artifact/BUILD-PROVENANCE.txt" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Summarise
         run: |
           INSTALLER="${{ steps.nsis.outputs.installer }}"
@@ -361,7 +387,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PokerTH-windows-combined-${{ github.sha }}
-          path: docker/windows/PokerTH-Combined-*-Setup.exe
+          path: windows-artifact/*
           if-no-files-found: error
           retention-days: 30
 
