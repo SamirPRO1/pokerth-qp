@@ -19,27 +19,36 @@ class AdmissionSourceContractTests(unittest.TestCase):
         self.assertRegex(official_cmake, r'if\(POKERTH_ENABLE_CT111_ADMISSION\)\s+target_compile_definitions\(pokerth_official_server PRIVATE POKERTH_ENABLE_CT111_ADMISSION\)')
         self.assertNotIn("POKERTH_ENABLE_CT111_ADMISSION", dedicated_cmake)
 
-    def test_attempt_lifecycle_gate_is_default_off_and_fails_closed(self):
+    def test_attempt_lifecycle_and_publication_gates_are_default_off(self):
         config = (ROOT / "src/config/configfile.cpp").read_text()
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         self.assertIn('ServerAdmissionAttemptLifecycleV2", CONFIG_TYPE_INT, "0"', config)
+        self.assertIn('ServerAdmissionPublishLifecycleV2", CONFIG_TYPE_INT, "0"', config)
         start = source.index("if (attemptLifecycleV2) {")
         end = source.index("bool ownerReady", start)
         guarded = source[start:end]
         self.assertIn("ExerciseAttemptV2", guarded)
-        self.assertIn("result.accepted = false", guarded)
+        self.assertIn("publishLifecycleV2", guarded)
         self.assertIn("return;", guarded)
+        start = source.index("const bool publishLifecycleV2 =")
+        end = source.index("const int adapterUid", start)
+        publish_gate = source[start:end]
+        self.assertIn("attemptLifecycleV2", publish_gate)
+        self.assertIn('ServerAdmissionPublishLifecycleV2', publish_gate)
         self.assertIn('"publishable"', source)
         self.assertIn('"cancel_attempt"', source)
 
-    def test_attempt_path_has_exact_lifecycle_ipc_but_stays_nonpublishing(self):
+    def test_attempt_path_has_exact_lifecycle_ipc_and_separate_publish_gate(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         epoch = (ROOT / "src/net/ct111admissionepoch.h").read_text()
         start = source.index("if (attemptLifecycleV2) {")
         end = source.index("bool ownerReady", start)
         attempt_path = source[start:end]
         self.assertIn("ExerciseAttemptV2", attempt_path)
-        self.assertIn("result.accepted = false", attempt_path)
+        self.assertIn("publishLifecycleV2", attempt_path)
+        exercise_start = source.index("void ExerciseAttemptV2(")
+        exercise_end = source.index("bool RedeemAdmissionTicket(", exercise_start)
+        self.assertIn("if (activated && publishLifecycle", source[exercise_start:exercise_end])
         for operation in ("activate_attempt", "close_attempt", "query_attempt"):
             self.assertIn('"' + operation + '"', epoch)
             self.assertIn('"' + operation + '"', source)
@@ -82,7 +91,7 @@ class AdmissionSourceContractTests(unittest.TestCase):
         async_header = (ROOT / "src/net/ct111admissionasync.h").read_text()
         self.assertIn("class CancellationLane", async_header)
         self.assertIn("m_cancelLane.Reserve()", async_header)
-        self.assertIn("m_cancelLane.Enqueue", async_header)
+        self.assertIn("reservation->Enqueue", async_header)
         self.assertIn("m_cancelLane.StopAndDrain()", async_header)
         self.assertIn("ct111_cancel_lane=inflight_unresolved_on_shutdown", async_header)
         self.assertIn("ct111_cancel_lane=retry_budget_exhausted", async_header)

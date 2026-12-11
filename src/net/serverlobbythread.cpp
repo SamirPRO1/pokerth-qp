@@ -467,14 +467,22 @@ std::string requestId;
 auto send = [&](const std::string &operation, const std::string &ticket, unsigned expectedVersion,
         std::chrono::milliseconds budget, const std::string &state, unsigned stateVersion,
         bool redeem, const std::string &expectedSessionIdentity) {
+const auto started = std::chrono::steady_clock::now();
+bool acknowledged = false;
 try {
 const std::string response = ownerLock->SendAttemptOperationV2(socketPath, audience, operation,
         adapterUid, ownerGeneration, identity, ticket, expectedVersion, budget, requestId,
         expectedSessionIdentity);
-return AttemptAck(response, requestId, state, stateVersion, redeem, expectedSessionIdentity,
+acknowledged = AttemptAck(response, requestId, state, stateVersion, redeem, expectedSessionIdentity,
                 redeem ? &result.playerDbId : nullptr,
                 redeem ? &result.canonicalName : nullptr);
-} catch (...) { return false; }
+} catch (...) {}
+const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started).count();
+std::clog << "ct111_admission_ipc operation=" << operation
+          << " elapsed_us=" << elapsed << " budget_ms=" << budget.count()
+          << " acknowledged=" << acknowledged << std::endl;
+return acknowledged;
 };
 std::string cancelRequest;
 auto readState = [ownerLock, socketPath, audience, adapterUid, ownerGeneration, identity, sessionIdentity]() -> std::string {
@@ -1578,6 +1586,7 @@ ServerLobbyThread::HandleAdmissionTimeout(std::uint64_t sessionId, std::uint64_t
 	m_pendingTicketAdmissions.erase(found);
 	m_admissionCompletionGate.Forget(sessionId, generation);
 	if (session && session->GetState() != SessionData::Closed) {
+		std::clog << "ct111_admission_timeout session=" << sessionId << " generation=" << generation << std::endl;
 		LOG_MSG("Ticket admission timed out for session #" << sessionId << ".");
 		SessionError(session, ERR_NET_INVALID_PASSWORD);
 	}
@@ -1592,8 +1601,13 @@ ServerLobbyThread::HandleAdmissionResult(ct111admission::AdmissionResult &&resul
             LOG_ERROR("Stale ticket completion could not queue exact close; owner epoch will reconcile.");
         return;
     }
-    if (!m_admissionCompletionGate.Complete(result.sessionId, result.generation,
-            ct111admission::Clock::now())) {
+    const bool admissionCompleted = m_admissionCompletionGate.Complete(result.sessionId, result.generation,
+            ct111admission::Clock::now());
+    std::clog << "ct111_admission_completion session=" << result.sessionId
+              << " generation=" << result.generation
+              << " accepted=" << result.accepted
+              << " completed_before_deadline=" << admissionCompleted << std::endl;
+    if (!admissionCompleted) {
         boost::shared_ptr<SessionData> expired = found->second.session.lock();
         CancelPendingAdmission(result.sessionId);
         if (result.closeLifecycle && !result.ScheduleLifecycleClose())
@@ -1981,6 +1995,13 @@ ServerLobbyThread::HandleNetPacketInitInternal(boost::shared_ptr<SessionData> se
 	const bool requireAdmissionTicket = m_serverConfig.readConfigInt("ServerRequireAdmissionTicket") != 0;
 #else
 	const bool requireAdmissionTicket = false;
+#endif
+#ifdef POKERTH_ENABLE_CT111_ADMISSION
+	std::clog << "ct111_init_dispatch session=" << session->GetId()
+	          << " resolved=" << (resolvedAdmission != NULL)
+	          << " ticket_required=" << requireAdmissionTicket
+	          << " login=" << static_cast<int>(initMessage.login())
+	          << " ticket_present=" << initMessage.has_admissionticket() << std::endl;
 #endif
 
 	if (initMessage.login() == InitMessage::guestLogin) {

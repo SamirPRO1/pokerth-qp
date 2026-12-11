@@ -461,6 +461,7 @@ ConfigFile::ConfigFile(char *argv0, bool readonly) : noWriteAccess(readonly)
 	configList.push_back(ConfigInfo("ServerAdmissionEpochLockFile", CONFIG_TYPE_STRING, ""));
 	configList.push_back(ConfigInfo("ServerAdmissionOwnerClaimV2", CONFIG_TYPE_INT, "0"));
 	configList.push_back(ConfigInfo("ServerAdmissionAttemptLifecycleV2", CONFIG_TYPE_INT, "0"));
+	configList.push_back(ConfigInfo("ServerAdmissionPublishLifecycleV2", CONFIG_TYPE_INT, "0"));
 	configList.push_back(ConfigInfo("ServerAdmissionAudience", CONFIG_TYPE_STRING, ""));
 	configList.push_back(ConfigInfo("ServerAdmissionAdapterUid", CONFIG_TYPE_INT, "0"));
 	configList.push_back(ConfigInfo("ServerLimitRankNum", CONFIG_TYPE_INT, "4"));
