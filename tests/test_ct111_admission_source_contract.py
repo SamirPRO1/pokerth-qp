@@ -100,6 +100,25 @@ class AdmissionSourceContractTests(unittest.TestCase):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         self.assertIn("fields.size() == tree.size()", source)
 
+    def test_ticket_capability_is_reported_to_client_and_registered_login_is_blocked(self):
+        state = (ROOT / "src/net/clientstate.cpp").read_text()
+        callback = (ROOT / "src/net/clientcallback.h").read_text()
+        qml = (ROOT / "src/gui/qt6-qml/cpp/serverconnectionhandler.cpp").read_text()
+        widgets = (ROOT / "src/gui/qt/startwindow/startwindowimpl.cpp").read_text()
+        self.assertIn("SignalNetClientLoginShow(netAnnounce.supportsadmissiontickets())", state)
+        self.assertIn("SignalNetClientLoginShow(bool admissionTicketsRequired)", callback)
+        qml_start = qml.index("void ServerConnectionHandler::onNetClientLoginShow(bool admissionTicketsRequired)")
+        qml_end = qml.index("QString ServerConnectionHandler::networkErrorMessage", qml_start)
+        qml_login = qml[qml_start:qml_end]
+        self.assertIn("admissionTicketsRequired && !m_pendingIsGuest", qml_login)
+        self.assertIn("Registered sign-in is unavailable", qml_login)
+        self.assertIn("m_pendingPassword.clear()", qml_login)
+        self.assertIn("emit connectionFailed(message)", qml_login)
+        self.assertNotIn("handleLoginDialog()", qml_login[:qml_login.index("return;")])
+        self.assertIn("Registered sign-in is unavailable on this server with this client.", widgets)
+        self.assertIn("myInternetGameLoginDialog->checkBox_guest->setChecked(true)", widgets)
+        self.assertIn("myInternetGameLoginDialog->groupBox_reguser->setEnabled(false)", widgets)
+
     def test_shutdown_joins_workers_before_clearing_sessions(self):
         source = (ROOT / "src/net/serverlobbythread.cpp").read_text()
         start = source.index("ServerLobbyThread::Main()")

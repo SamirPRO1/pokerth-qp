@@ -205,8 +205,17 @@ void ServerConnectionHandler::onNetClientConnect(int actionID)
 	}
 }
 
-void ServerConnectionHandler::onNetClientLoginShow()
+void ServerConnectionHandler::onNetClientLoginShow(bool admissionTicketsRequired)
 {
+	if (admissionTicketsRequired && !m_pendingIsGuest) {
+		m_pendingPassword.clear();
+		const QString message = tr("Registered sign-in is unavailable: this server requires an updated PokerTH client. Choose Continue as Guest to enter without an account.");
+		m_isConnecting = false;
+		emit isConnectingChanged(false);
+		updateProgress(0, message);
+		emit connectionFailed(message);
+		return;
+	}
 	handleLoginDialog();
 }
 

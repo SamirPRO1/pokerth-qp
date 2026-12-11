@@ -116,11 +116,11 @@ void QmlGuiInterface::SignalNetClientError(int errorID, int osErrorID)
 	IosBackgroundSession::stop();
 }
 
-void QmlGuiInterface::SignalNetClientLoginShow()
+void QmlGuiInterface::SignalNetClientLoginShow(bool admissionTicketsRequired)
 {
 	if (m_handler) {
-		QMetaObject::invokeMethod(m_handler, [this]() {
-			m_handler->onNetClientLoginShow();
+		QMetaObject::invokeMethod(m_handler, [this, admissionTicketsRequired]() {
+			m_handler->onNetClientLoginShow(admissionTicketsRequired);
 		}, Qt::QueuedConnection);
 	}
 }

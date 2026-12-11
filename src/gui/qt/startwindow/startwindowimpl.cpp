@@ -317,7 +317,7 @@ startWindowImpl::startWindowImpl(ConfigFile *c, Log *l)
 	connect(this, SIGNAL(signalNetClientServerListClear()), myServerListDialog, SLOT(clearList()));
 	connect(this, SIGNAL(signalNetClientServerListAdd(unsigned)), myServerListDialog, SLOT(addServerItem(unsigned)));
 
-	connect(this, SIGNAL(signalNetClientLoginShow()), this, SLOT(callInternetGameLoginDialog()));
+	connect(this, SIGNAL(signalNetClientLoginShow(bool)), this, SLOT(callInternetGameLoginDialog(bool)));
 	connect(this, SIGNAL(signalNetClientRejoinPossible(unsigned)), this, SLOT(callRejoinPossibleDialog(unsigned)));
 
 	connect(this, SIGNAL(signalNetClientSelfJoined(unsigned, QString, bool)), myStartNetworkGameDialog, SLOT(joinedNetworkGame(unsigned, QString, bool)));
@@ -583,7 +583,7 @@ void startWindowImpl::joinGameLobby()
 }
 
 
-void startWindowImpl::callInternetGameLoginDialog()
+void startWindowImpl::callInternetGameLoginDialog(bool admissionTicketsRequired)
 {
 
 	//login
@@ -596,7 +596,16 @@ void startWindowImpl::callInternetGameLoginDialog()
 		msgBoxOutdatedVersion.activateWindow();
 	}
 
+	if (admissionTicketsRequired) {
+		QMessageBox::information(this, tr("Client update required"),
+				tr("Registered sign-in is unavailable on this server with this client. "
+				   "Update PokerTH to sign in, or continue as a guest."));
+		myInternetGameLoginDialog->checkBox_guest->setChecked(true);
+		myInternetGameLoginDialog->groupBox_reguser->setEnabled(false);
+	}
+
 	myInternetGameLoginDialog->exec();
+	myInternetGameLoginDialog->groupBox_reguser->setEnabled(true);
 
 	if(myInternetGameLoginDialog->result() == QDialog::Accepted) {
 		//send login infos

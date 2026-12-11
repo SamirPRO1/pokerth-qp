@@ -117,7 +117,7 @@ signals:
 	void signalNetClientServerListShow();
 	void signalNetClientServerListClear();
 	void signalNetClientServerListAdd(unsigned serverId);
-	void signalNetClientLoginShow();
+	void signalNetClientLoginShow(bool admissionTicketsRequired);
 	void signalNetClientRejoinPossible(unsigned gameId);
 	void signalNetClientGameInfo(int actionID);
 	void signalNetClientError(int errorID, int osErrorID);
@@ -167,7 +167,7 @@ public slots:
 	void callCreateNetworkGameDialog();
 	void callJoinNetworkGameDialog();
 	void showLobbyDialog();
-	void callInternetGameLoginDialog();
+	void callInternetGameLoginDialog(bool admissionTicketsRequired);
 	void callRejoinPossibleDialog(unsigned);
 	void joinGameLobby();
 	void showClientDialog();

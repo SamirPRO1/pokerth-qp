@@ -134,7 +134,7 @@ public:
 	void SignalNetClientServerListAdd(unsigned serverId);
 	void SignalNetClientServerListShow();
 	void SignalNetClientServerListClear();
-	void SignalNetClientLoginShow();
+	void SignalNetClientLoginShow(bool admissionTicketsRequired);
 	void SignalNetClientRejoinPossible(unsigned gameId);
 	void SignalNetClientPostRiverShowCards(unsigned playerId);
 	void SignalNetClientGameInfo(int actionID);

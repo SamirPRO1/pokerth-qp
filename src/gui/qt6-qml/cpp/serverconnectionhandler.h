@@ -129,7 +129,7 @@ signals:
 
 public slots:
 	void onNetClientConnect(int actionID);
-	void onNetClientLoginShow();
+	void onNetClientLoginShow(bool admissionTicketsRequired);
 	void onNetClientError(int errorID, int osErrorID);
 	// Errors of the embedded server (hosting your own network game). Without
 	// this path an occupied port when hosting went unnoticed, for example.

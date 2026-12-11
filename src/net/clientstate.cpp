@@ -1485,7 +1485,7 @@ ClientStateStartSession::InternalHandlePacket(boost::shared_ptr<ClientThread> cl
 
 		// CASE 1: Authenticated login (username, challenge/response for password).
 		if (netAnnounce.servertype() == AnnounceMessage::serverTypeInternetAuth) {
-			client->GetCallback().SignalNetClientLoginShow();
+			client->GetCallback().SignalNetClientLoginShow(netAnnounce.supportsadmissiontickets());
 			client->SetState(ClientStateWaitEnterLogin::Instance());
 		}
 		// CASE 2: Unauthenticated login (network game or dedicated server without auth backend).

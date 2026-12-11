@@ -123,7 +123,7 @@ public:
 	virtual void SignalNetClientConnect(int actionID) override;
 	virtual void SignalNetClientGameInfo(int actionID) override;
 	virtual void SignalNetClientError(int errorID, int osErrorID) override;
-	virtual void SignalNetClientLoginShow() override;
+	virtual void SignalNetClientLoginShow(bool admissionTicketsRequired) override;
 
 	virtual void SignalNetClientSelfJoined(unsigned playerId, const std::string &playerName, bool isGameAdmin) override;
 	virtual void SignalNetClientNotification(int notificationId) override;

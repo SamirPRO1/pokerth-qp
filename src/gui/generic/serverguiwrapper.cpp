@@ -122,9 +122,9 @@ void ServerGuiWrapper::SignalNetClientServerListShow()
 	if (myClientcb) myClientcb->SignalNetClientServerListShow();
 }
 
-void ServerGuiWrapper::SignalNetClientLoginShow()
+void ServerGuiWrapper::SignalNetClientLoginShow(bool admissionTicketsRequired)
 {
-	if (myClientcb) myClientcb->SignalNetClientLoginShow();
+	if (myClientcb) myClientcb->SignalNetClientLoginShow(admissionTicketsRequired);
 }
 
 void ServerGuiWrapper::SignalNetClientRejoinPossible(unsigned gameId)

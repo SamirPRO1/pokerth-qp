@@ -92,7 +92,7 @@ public:
 	virtual void SignalNetClientServerListClear() = 0;
 	virtual void SignalNetClientServerListShow() = 0;
 
-	virtual void SignalNetClientLoginShow() = 0;
+	virtual void SignalNetClientLoginShow(bool admissionTicketsRequired) = 0;
 	virtual void SignalNetClientRejoinPossible(unsigned gameId) = 0;
 	virtual void SignalNetClientPostRiverShowCards(unsigned playerId) = 0;
 

@@ -317,9 +317,9 @@ void GuiWrapper::SignalNetClientServerListShow()
 {
 	myStartWindow->signalNetClientServerListShow();
 }
-void GuiWrapper::SignalNetClientLoginShow()
+void GuiWrapper::SignalNetClientLoginShow(bool admissionTicketsRequired)
 {
-	myStartWindow->signalNetClientLoginShow();
+	myStartWindow->signalNetClientLoginShow(admissionTicketsRequired);
 }
 void GuiWrapper::SignalNetClientRejoinPossible(unsigned gameId)
 {
