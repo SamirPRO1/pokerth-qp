@@ -3,6 +3,7 @@
 
 #include <openssl/crypto.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -244,7 +245,7 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stopping)
                 return false;
-            m_queue.emplace_back(std::move(work));
+            m_queue.push_back(PendingWork{std::move(work), 0, Clock::now()});
             reservation = false;
         }
         m_ready.notify_one();
@@ -266,55 +267,81 @@ public:
     }
 
 private:
+    struct PendingWork
+    {
+        std::function<bool()> work;
+        unsigned retryRounds;
+        Clock::time_point nextAttempt;
+    };
+
     void Loop()
     {
         for (;;) {
-            std::function<bool()> work;
+            PendingWork pending;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
-                m_ready.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
-                if (m_queue.empty() && m_stopping)
-                    return;
-                work = std::move(m_queue.front());
-                m_queue.pop_front();
-            }
-            std::chrono::milliseconds retryDelay(100);
-            unsigned retryRounds = 0;
-            for (;;) {
-                bool complete = false;
-                try { complete = work(); }
-                catch (...) {
-                    std::clog << "ct111_cancel_lane=retryable_work_failure" << std::endl;
-                }
-                if (complete)
-                    break;
-                if (++retryRounds >= 8) {
-                    std::clog << "ct111_cancel_lane=retry_budget_exhausted; "
-                              << "next owner epoch must reconcile" << std::endl;
-                    break;
-                }
-                std::unique_lock<std::mutex> lock(m_mutex);
-                if (m_stopping) {
-                    std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
-                              << "next owner epoch must reconcile" << std::endl;
-                    break;
-                }
-                m_ready.wait_for(lock, retryDelay, [this] { return m_stopping; });
-                retryDelay = std::min(retryDelay * 2, std::chrono::milliseconds(1000));
-                if (m_stopping) {
-                    std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
-                              << "next owner epoch must reconcile" << std::endl;
+                for (;;) {
+                    if (m_queue.empty()) {
+                        if (m_stopping) return;
+                        m_ready.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
+                        continue;
+                    }
+                    auto next = std::min_element(m_queue.begin(), m_queue.end(),
+                        [](const PendingWork &a, const PendingWork &b) {
+                            return a.nextAttempt < b.nextAttempt;
+                        });
+                    if (!m_stopping && next->nextAttempt > Clock::now()) {
+                        m_ready.wait_until(lock, next->nextAttempt);
+                        continue;
+                    }
+                    pending = std::move(*next);
+                    m_queue.erase(next);
                     break;
                 }
             }
-            Release();
+
+            bool complete = false;
+            try { complete = pending.work(); }
+            catch (...) {
+                std::clog << "ct111_cancel_lane=retryable_work_failure" << std::endl;
+            }
+            if (complete) {
+                Release();
+                std::clog << "ct111_cancel_lane=cleanup_resolved retry_round="
+                          << pending.retryRounds << std::endl;
+                continue;
+            }
+            ++pending.retryRounds;
+            const unsigned shift = std::min(pending.retryRounds - 1, 6u);
+            const auto delay = std::min(std::chrono::milliseconds(100) * (1u << shift),
+                                        std::chrono::milliseconds(5000));
+            pending.nextAttempt = Clock::now() + delay;
+            const unsigned retryRounds = pending.retryRounds;
+            bool stopping = false;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                stopping = m_stopping;
+                if (stopping) {
+                    if (m_reserved != 0) --m_reserved;
+                } else {
+                    m_queue.emplace_back(std::move(pending));
+                }
+            }
+            if (stopping) {
+                std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
+                          << "next owner epoch must reconcile" << std::endl;
+                continue;
+            }
+            std::clog << "ct111_cancel_lane=retry_scheduled retry_round="
+                      << retryRounds << " delay_ms=" << delay.count() << std::endl;
+            m_ready.notify_all();
         }
     }
 
     const std::size_t m_capacity;
     std::mutex m_mutex;
     std::condition_variable m_ready;
-    std::deque<std::function<bool()>> m_queue;
+    std::deque<PendingWork> m_queue;
     std::vector<std::thread> m_workers;
     std::size_t m_reserved = 0;
     bool m_stopping = false;
