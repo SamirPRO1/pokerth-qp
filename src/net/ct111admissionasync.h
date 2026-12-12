@@ -258,8 +258,8 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stopping = true;
         }
-        // Let the workers make one final attempt for every queued close. Any
-        // unresolved rows remain owner-fenced for next-epoch reconciliation.
+        // In-flight callbacks get to finish. Queued unresolved callbacks are
+        // retained durably and reconciled by the next owner epoch.
         m_ready.notify_all();
         for (std::thread &worker : m_workers)
             if (worker.joinable()) worker.join();
@@ -267,6 +267,12 @@ public:
     }
 
 private:
+    void Log(const std::string &message)
+    {
+        std::lock_guard<std::mutex> lock(m_logMutex);
+        std::clog << message << std::endl;
+    }
+
     struct PendingWork
     {
         std::function<bool()> work;
@@ -281,8 +287,17 @@ private:
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 for (;;) {
+                    if (m_stopping) {
+                        const std::size_t abandoned = m_queue.size();
+                        m_queue.clear();
+                        m_reserved -= std::min(m_reserved, abandoned);
+                        lock.unlock();
+                        if (abandoned != 0)
+                            Log("ct111_cancel_lane=queued_unresolved_on_shutdown count="
+                                + std::to_string(abandoned) + "; next owner epoch must reconcile");
+                        return;
+                    }
                     if (m_queue.empty()) {
-                        if (m_stopping) return;
                         m_ready.wait(lock, [this] { return m_stopping || !m_queue.empty(); });
                         continue;
                     }
@@ -303,12 +318,12 @@ private:
             bool complete = false;
             try { complete = pending.work(); }
             catch (...) {
-                std::clog << "ct111_cancel_lane=retryable_work_failure" << std::endl;
+                Log("ct111_cancel_lane=retryable_work_failure");
             }
             if (complete) {
                 Release();
-                std::clog << "ct111_cancel_lane=cleanup_resolved retry_round="
-                          << pending.retryRounds << std::endl;
+                Log("ct111_cancel_lane=cleanup_resolved retry_round="
+                    + std::to_string(pending.retryRounds));
                 continue;
             }
             ++pending.retryRounds;
@@ -328,18 +343,19 @@ private:
                 }
             }
             if (stopping) {
-                std::clog << "ct111_cancel_lane=inflight_unresolved_on_shutdown; "
-                          << "next owner epoch must reconcile" << std::endl;
+                Log("ct111_cancel_lane=inflight_unresolved_on_shutdown; "
+                    "next owner epoch must reconcile");
                 continue;
             }
-            std::clog << "ct111_cancel_lane=retry_scheduled retry_round="
-                      << retryRounds << " delay_ms=" << delay.count() << std::endl;
+            Log("ct111_cancel_lane=retry_scheduled retry_round="
+                + std::to_string(retryRounds) + " delay_ms=" + std::to_string(delay.count()));
             m_ready.notify_all();
         }
     }
 
     const std::size_t m_capacity;
     std::mutex m_mutex;
+    std::mutex m_logMutex;
     std::condition_variable m_ready;
     std::deque<PendingWork> m_queue;
     std::vector<std::thread> m_workers;
